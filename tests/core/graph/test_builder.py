@@ -6,7 +6,7 @@ import pytest
 
 from xyh.core.graph import builder
 from xyh.core.graph.node import Node
-from xyh.core.specs.specs import Context, HistogramsOutput, WeightProduct
+from xyh.core.specs.specs import Context, Defines, Filter, HistogramsOutput
 from xyh.core.specs.storage import SpecsStorage
 
 
@@ -49,72 +49,213 @@ def _chain(node):
     return out[::-1]
 
 
-class TestFiltersAndWeights:
-    def test_chain_order_is_input_filters_weights_product(
-        self, context, storage
-    ):
-        last = builder._build_context_nodes_for_filters_and_weights_operations(
-            context, storage
-        )
-        ops = [n.operation for n in _chain(last)]
-        assert ops == [
-            "input_files",
-            "filter",
-            "filter",
-            "weight",
-            "weight",
-            "weight_product",
-        ]
+def _chains(contexts, storage, registry=None, with_weights=True):
+    if registry is None:
+        registry = builder._NodeRegistry()
+    return builder._build_dataset_chains(
+        contexts, storage, registry, with_weights
+    )
+
+
+def _hist_leaves(context, storage, variables, registry=None):
+    if registry is None:
+        registry = builder._NodeRegistry()
+    (chain,) = _chains([context], storage, registry)
+    return builder._build_context_nodes_for_histograms(
+        chain, storage, variables, registry
+    )
+
+
+def _other_context(context, **kwargs):
+    values = {
+        "campaign": context.campaign,
+        "channel": context.channel,
+        "category": context.category,
+        "dataset": context.dataset,
+        "process": context.process,
+        "variation": context.variation,
+    }
+    values.update(kwargs)
+    return Context(**values)
+
+
+class TestDatasetChains:
+    def test_chain_order_is_input_define_filters(self, context, storage):
+        (chain,) = _chains([context], storage)
+        ops = [n.operation for n in _chain(chain.node)]
+        assert ops == ["input_files", "define", "filter", "filter"]
 
     def test_chain_preserves_spec_order_and_single_parents(
         self, context, storage
     ):
-        last = builder._build_context_nodes_for_filters_and_weights_operations(
-            context, storage
-        )
-        chain = _chain(last)
-        assert all(len(n.parents) <= 1 for n in chain)
-        assert [n.data.name for n in chain[1:3]] == ["f1", "f2"]
-        assert [n.data.name for n in chain[3:5]] == ["w1", "w2"]
+        (chain,) = _chains([context], storage)
+        nodes = _chain(chain.node)
+        assert all(len(n.parents) <= 1 for n in nodes)
+        assert [n.data.name for n in nodes[2:]] == ["f1", "f2"]
 
-    def test_product_node_carries_all_weights(self, context, storage):
-        last = builder._build_context_nodes_for_filters_and_weights_operations(
-            context, storage
-        )
-        assert isinstance(last.data, WeightProduct)
-        assert last.data.weights == storage.get_weights_specs.return_value
+    def test_deferred_filters_are_placed_last_in_original_order(
+        self, context, storage, make_filter
+    ):
+        storage.get_filters_specs.return_value = [
+            Filter(name="d1", expression="a", deferred=True),
+            make_filter(name="f1"),
+            Filter(name="d2", expression="b", deferred=True),
+            make_filter(name="f3"),
+        ]
+        (chain,) = _chains([context], storage)
+        names = [n.data.name for n in _chain(chain.node)[2:]]
+        assert names == ["f1", "f3", "d1", "d2"]
 
-    def test_specs_requested_for_given_context(self, context, storage):
-        builder._build_context_nodes_for_filters_and_weights_operations(
-            context, storage
+    def test_define_node_holds_union_of_weights_with_unique_names(
+        self, context, storage, make_weight
+    ):
+        storage.get_weights_specs.return_value = [
+            make_weight(name="w1", expression="a"),
+            make_weight(name="w2", expression="b"),
+        ]
+        (chain,) = _chains([context], storage)
+        define = _chain(chain.node)[1]
+        assert isinstance(define.data, Defines)
+        names = [n for n, _ in define.data.columns]
+        assert len(names) == 3
+        assert all(
+            n.startswith(("__weight_w1__", "__weight_w2__", "__total_weight__"))
+            for n in names
         )
-        storage.get_dataset_spec.assert_called_once_with(context)
-        storage.get_filters_specs.assert_called_once_with(context)
-        storage.get_weights_specs.assert_called_once_with(context)
+        expressions = dict(define.data.columns)
+        w1, w2 = (c for _, c in chain.weights.weight_columns)
+        assert expressions[w1] == "a"
+        assert expressions[w2] == "b"
+        assert expressions[chain.weights.total_weight_column] == f"{w1} * {w2}"
 
-    def test_no_filters_no_weights_chain_is_input_then_product(
+    def test_weight_column_names_contain_hash_of_expression(self, make_weight):
+        a = builder._weight_column_name(make_weight(name="w", expression="a"))
+        b = builder._weight_column_name(make_weight(name="w", expression="b"))
+        assert a != b
+        assert a.startswith("__weight_w__")
+        assert len(a.rsplit("__", 1)[1]) == 10
+
+    def test_same_weight_name_with_different_expressions_do_not_collide(
+        self, context, storage, make_weight
+    ):
+        other = _other_context(context, category="cat2")
+        storage.get_weights_specs.side_effect = lambda c: [
+            make_weight(
+                name="w", expression="a" if c.category == "cat" else "b"
+            )
+        ]
+        chains = _chains([context, other], storage)
+        define = _chain(chains[0].node)[1]
+        assert define in _chain(chains[1].node)
+        assert len(define.data.columns) == 4
+        assert (
+            chains[0].weights.weight_columns != chains[1].weights.weight_columns
+        )
+
+    def test_identical_weights_across_contexts_are_defined_once(
         self, context, storage
     ):
-        storage.get_filters_specs.return_value = []
+        others = [
+            _other_context(context, category="cat2"),
+            _other_context(context, variation="up"),
+        ]
+        chains = _chains([context, *others], storage)
+        defines = {_chain(c.node)[1] for c in chains}
+        assert len(defines) == 1
+        (define,) = defines
+        # Two weights plus one total weight, independent of the contexts
+        assert len(define.data.columns) == 3
+        assert len({c.weights.total_weight_column for c in chains}) == 1
+
+    def test_total_weight_columns_are_deduplicated(
+        self, context, storage, make_weight
+    ):
+        other = _other_context(context, category="cat2")
+        storage.get_weights_specs.side_effect = lambda c: [
+            make_weight(name="w1", expression="a"),
+            *(
+                [make_weight(name="w2", expression="b")]
+                if c.category == "cat2"
+                else []
+            ),
+        ]
+        chains = _chains([context, other], storage)
+        define = _chain(chains[0].node)[1]
+        totals = [n for n, _ in define.data.columns if "__total_weight__" in n]
+        assert len(totals) == 2
+
+    def test_no_weights_define_total_weight_one(self, context, storage):
         storage.get_weights_specs.return_value = []
-        last = builder._build_context_nodes_for_filters_and_weights_operations(
-            context, storage
+        (chain,) = _chains([context], storage)
+        define = _chain(chain.node)[1]
+        assert chain.weights.weight_columns == ()
+        assert define.data.columns == (
+            (chain.weights.total_weight_column, "1.0"),
         )
-        assert [n.operation for n in _chain(last)] == [
+
+    def test_one_input_and_define_node_per_dataset(
+        self, context, storage, make_dataset
+    ):
+        storage.get_dataset_spec.side_effect = lambda c: make_dataset(
+            dataset=c.dataset, files={"main": [f"{c.dataset}.root"]}
+        )
+        contexts = [
+            context,
+            _other_context(context, category="cat2"),
+            _other_context(context, dataset="ds2"),
+        ]
+        chains = _chains(contexts, storage)
+        inputs = {_chain(c.node)[0] for c in chains}
+        defines = {_chain(c.node)[1] for c in chains}
+        assert len(inputs) == 2
+        assert len(defines) == 2
+
+    def test_categories_share_filter_prefix_nodes(
+        self, context, storage, make_filter
+    ):
+        other = _other_context(context, category="cat2")
+        storage.get_filters_specs.side_effect = lambda c: [
+            make_filter(name="f1"),
+            make_filter(name="f2"),
+            Filter(name=f"clf_{c.category}", expression="x", deferred=True),
+        ]
+        a, b = _chains([context, other], storage)
+        nodes_a, nodes_b = _chain(a.node), _chain(b.node)
+        assert nodes_a[:4] == nodes_b[:4]
+        assert nodes_a[3] is nodes_b[3]
+        assert nodes_a[4] is not nodes_b[4]
+
+    def test_without_weights_no_define_node_is_created(self, context, storage):
+        (chain,) = _chains([context], storage, with_weights=False)
+        ops = [n.operation for n in _chain(chain.node)]
+        assert ops == ["input_files", "filter", "filter"]
+        assert chain.weights is None
+
+    def test_no_filters_chain_ends_at_define_node(self, context, storage):
+        storage.get_filters_specs.return_value = []
+        (chain,) = _chains([context], storage)
+        assert [n.operation for n in _chain(chain.node)] == [
             "input_files",
-            "weight_product",
+            "define",
         ]
 
     def test_chain_is_deterministic(self, context, storage):
-        f = builder._build_context_nodes_for_filters_and_weights_operations
-        assert f(context, storage).hash == f(context, storage).hash
+        a = _chains([context], storage)[0].node
+        b = _chains([context], storage)[0].node
+        assert a.hash == b.hash
+
+    def test_chains_are_returned_in_context_order(self, context, storage):
+        contexts = [
+            _other_context(context, category="c2"),
+            context,
+        ]
+        chains = _chains(contexts, storage)
+        assert [c.context for c in chains] == contexts
 
 
 class TestHistograms:
     def test_one_leaf_per_variable_with_shared_parent(self, context, storage):
-        leaves = builder._build_context_nodes_for_histograms(
-            context, storage, ["pt", "eta", "mass"]
-        )
+        leaves = _hist_leaves(context, storage, ["pt", "eta", "mass"])
         assert [n.operation for n in leaves] == ["histogram"] * 3
         assert [n.data.binning.variable for n in leaves] == [
             "pt",
@@ -122,35 +263,56 @@ class TestHistograms:
             "mass",
         ]
         parent = leaves[0].parents[0]
-        assert parent.operation == "weight_product"
+        assert parent.operation == "filter"
         assert all(n.parents == (parent,) for n in leaves)
         assert len({n.hash for n in leaves}) == 3
 
     def test_histogram_specs_requested_per_variable(self, context, storage):
-        builder._build_context_nodes_for_histograms(
-            context, storage, ["pt", "eta"]
-        )
+        _hist_leaves(context, storage, ["pt", "eta"])
         calls = [c.args for c in storage.get_histogram_spec.call_args_list]
         assert calls == [(context, "pt"), (context, "eta")]
 
     def test_variables_none_uses_variables_of_context(self, context, storage):
-        leaves = builder._build_context_nodes_for_histograms(
-            context, storage, None
-        )
+        leaves = _hist_leaves(context, storage, None)
         storage.get_variables.assert_called_once_with(context)
         assert [n.data.binning.variable for n in leaves] == ["pt", "eta"]
 
     def test_explicit_variables_do_not_query_context_variables(
         self, context, storage
     ):
-        builder._build_context_nodes_for_histograms(context, storage, ["pt"])
+        _hist_leaves(context, storage, ["pt"])
         storage.get_variables.assert_not_called()
 
     def test_no_variables_returns_empty_list(self, context, storage):
-        assert (
-            builder._build_context_nodes_for_histograms(context, storage, [])
-            == []
+        assert _hist_leaves(context, storage, []) == []
+
+    def test_histogram_node_carries_total_weight_column(self, context, storage):
+        (chain,) = _chains([context], storage)
+        registry = builder._NodeRegistry()
+        (leaf,) = builder._build_context_nodes_for_histograms(
+            chain, storage, ["pt"], registry
         )
+        assert leaf.data.weight_column == chain.weights.total_weight_column
+        assert leaf.data.weight_column.startswith("__total_weight__")
+
+    def test_histogram_without_weights_raises(self, context, storage):
+        (chain,) = _chains([context], storage, with_weights=False)
+        with pytest.raises(ValueError, match="weights"):
+            builder._build_context_nodes_for_histograms(
+                chain, storage, ["pt"], builder._NodeRegistry()
+            )
+
+    def test_histogram_key_is_independent_of_weight_column(
+        self, context, storage
+    ):
+        from dataclasses import replace
+
+        from xyh.core.graph.serialization import _histogram_key
+
+        (leaf,) = _hist_leaves(context, storage, ["pt"])
+        bare = replace(leaf.data, weight_column=None)
+        assert _histogram_key(leaf.data) == _histogram_key(bare)
+        assert _histogram_key(leaf.data) == "c/ch/cat/p/ds/pt__nominal"
 
 
 class TestBuildGraphFromLeafNodes:
@@ -184,21 +346,17 @@ class TestBuildGraphFromLeafNodes:
         }
 
     def test_full_context_with_three_variables_counts(self, context, storage):
-        leaves = builder._build_context_nodes_for_histograms(
-            context, storage, ["pt", "eta", "mass"]
-        )
+        leaves = _hist_leaves(context, storage, ["pt", "eta", "mass"])
         graph = builder.build_graph_from_leaf_nodes(leaves)
-        assert graph.number_of_nodes() == 9
-        assert graph.number_of_edges() == 8
-        product = leaves[0].parents[0]
-        assert graph.out_degree(product.hash) == 3
+        assert graph.number_of_nodes() == 7
+        assert graph.number_of_edges() == 6
+        last_filter = leaves[0].parents[0]
+        assert graph.out_degree(last_filter.hash) == 3
 
     def test_node_ids_are_hashes_and_attribute_is_original_node(
         self, context, storage
     ):
-        leaves = builder._build_context_nodes_for_histograms(
-            context, storage, ["pt", "eta"]
-        )
+        leaves = _hist_leaves(context, storage, ["pt", "eta"])
         graph = builder.build_graph_from_leaf_nodes(leaves)
         for leaf in leaves:
             assert leaf.hash in graph
@@ -225,11 +383,13 @@ class TestBuildGraphFromLeafNodes:
         assert graph.number_of_edges() == 1
 
     def test_diamond_adds_shared_grandparent_once(
-        self, make_dataset, make_filter, make_weight, make_histogram
+        self, make_dataset, make_filter, make_histogram
     ):
         root = Node(operation="input_files", data=make_dataset())
         left = Node(operation="filter", data=make_filter(), parents=(root,))
-        right = Node(operation="weight", data=make_weight(), parents=(root,))
+        right = Node(
+            operation="filter", data=make_filter(name="g"), parents=(root,)
+        )
         child = Node(
             operation="histogram",
             data=make_histogram(),
@@ -244,46 +404,38 @@ class TestBuildGraphFromLeafNodes:
     def test_two_contexts_share_common_prefix_only(
         self, context, storage, make_filter
     ):
-        leaves_a = builder._build_context_nodes_for_histograms(
-            context, storage, ["pt"]
-        )
+        registry = builder._NodeRegistry()
+        leaves_a = _hist_leaves(context, storage, ["pt"], registry)
         # Second context differs from the first one from the second filter on
         storage.get_filters_specs.return_value = [
             make_filter(name="f1"),
             make_filter(name="f3"),
         ]
-        leaves_b = builder._build_context_nodes_for_histograms(
-            context, storage, ["pt"]
-        )
+        leaves_b = _hist_leaves(context, storage, ["pt"], registry)
         graph = builder.build_graph_from_leaf_nodes(leaves_a + leaves_b)
-        # Shared: input_files and f1. Distinct: f2/f3 and everything after
-        # (2 weights, product, histogram) -> 2 + 5 + 5 nodes.
-        assert graph.number_of_nodes() == 12
-        assert graph.number_of_edges() == 11
+        # Shared: input_files, define and f1. Distinct: f2/f3 and the
+        # histograms -> 3 + 2 + 2 nodes.
+        assert graph.number_of_nodes() == 7
+        assert graph.number_of_edges() == 6
         shared = leaves_a[0].parents[0]
-        while shared.operation != "input_files":
+        while shared.operation != "define":
             shared = shared.parents[0]
         assert graph.out_degree(shared.hash) == 1
         f1 = next(iter(graph.successors(shared.hash)))
         assert graph.out_degree(f1) == 2
 
     def test_identical_contexts_collapse_completely(self, context, storage):
-        leaves_a = builder._build_context_nodes_for_histograms(
-            context, storage, ["pt"]
-        )
-        leaves_b = builder._build_context_nodes_for_histograms(
-            context, storage, ["pt"]
-        )
+        registry = builder._NodeRegistry()
+        leaves_a = _hist_leaves(context, storage, ["pt"], registry)
+        leaves_b = _hist_leaves(context, storage, ["pt"], registry)
         graph = builder.build_graph_from_leaf_nodes(leaves_a + leaves_b)
-        assert graph.number_of_nodes() == 7
-        assert graph.number_of_edges() == 6
+        assert graph.number_of_nodes() == 5
+        assert graph.number_of_edges() == 4
 
     def test_result_is_dag_with_leaves_as_sinks_and_input_as_source(
         self, context, storage
     ):
-        leaves = builder._build_context_nodes_for_histograms(
-            context, storage, ["pt", "eta", "mass"]
-        )
+        leaves = _hist_leaves(context, storage, ["pt", "eta", "mass"])
         graph = builder.build_graph_from_leaf_nodes(leaves)
         assert nx.is_directed_acyclic_graph(graph)
         assert all(graph.out_degree(n.hash) == 0 for n in leaves)
@@ -452,7 +604,7 @@ class TestBuildSnapshotsGraph:
             [context], ["pt", "eta*"], storage, tmp_path
         )
         (snap,) = self._nodes(graph, "snapshot")
-        assert snap.parents[0].operation == "weight_product"
+        assert snap.parents[0].operation == "filter"
         assert (
             snap.data.campaign,
             snap.data.channel,
@@ -462,6 +614,20 @@ class TestBuildSnapshotsGraph:
             snap.data.variation,
         ) == ("c", "ch", "cat", "ds", "p", "nominal")
         assert snap.data.columns == ["pt", "eta*"]
+
+    def test_snapshot_node_carries_total_weight_and_weight_columns(
+        self, context, storage, tmp_path
+    ):
+        (graph,) = builder.build_snapshots_graph(
+            [context], None, storage, tmp_path
+        )
+        (snap,) = self._nodes(graph, "snapshot")
+        assert snap.data.total_weight_column.startswith("__total_weight__")
+        assert [n for n, _ in snap.data.weight_columns] == ["w1", "w2"]
+        define = next(n for n in _chain(snap) if n.operation == "define")
+        defined = {n for n, _ in define.data.columns}
+        assert snap.data.total_weight_column in defined
+        assert {c for _, c in snap.data.weight_columns} <= defined
 
     def test_columns_none_is_passed_to_snapshot_spec(
         self, context, storage, tmp_path
@@ -531,7 +697,7 @@ class TestBuildBinningGraph:
             "pt",
         ]
         for leaf in leaves:
-            assert leaf.parents[0].operation == "weight_product"
+            assert leaf.parents[0].operation == "filter"
             assert leaf.outputs["binning_file"].path == os.path.join(
                 str(tmp_path),
                 "c",
@@ -539,6 +705,12 @@ class TestBuildBinningGraph:
                 leaf.data.binning.variable,
                 "ds.npz",
             )
+
+    def test_binning_graph_has_no_define_node(self, context, storage, tmp_path):
+        (graph,) = builder.build_binning_graph(
+            [context], storage, tmp_path, variables=["pt"]
+        )
+        assert not self._nodes(graph, "define")
 
     def test_variables_none_uses_variables_of_context(
         self, context, storage, tmp_path
@@ -633,9 +805,8 @@ class TestNodeRegistry:
 
     def test_identical_chains_share_node_objects(self, context, storage):
         registry = builder._NodeRegistry()
-        f = builder._build_context_nodes_for_filters_and_weights_operations
-        a = f(context, storage, registry)
-        b = f(context, storage, registry)
+        a = _chains([context], storage, registry)[0].node
+        b = _chains([context], storage, registry)[0].node
         assert a is b
         assert a.parents[0] is b.parents[0]
 
@@ -643,7 +814,6 @@ class TestNodeRegistry:
         self, context, storage
     ):
         registry = builder._NodeRegistry()
-        f = builder._build_context_nodes_for_histograms
-        leaves_a = f(context, storage, ["pt"], registry)
-        leaves_b = f(context, storage, ["pt"], registry)
+        leaves_a = _hist_leaves(context, storage, ["pt"], registry)
+        leaves_b = _hist_leaves(context, storage, ["pt"], registry)
         assert leaves_a[0] is leaves_b[0]

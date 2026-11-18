@@ -1,5 +1,6 @@
 import itertools
 import logging
+from fnmatch import fnmatch
 from typing import Any
 
 from xyh.core.config import load_fn, load_inventory
@@ -9,10 +10,34 @@ from xyh.core.config.util import (
     skip_process_in_category,
 )
 from xyh.core.specs.specs import Filter, FiltersAndWeights, Weight
+from xyh.filters import DEFERRED_FILTERS
 from xyh.variations import default_variations  # TODO load dynamically
 
 # Set up logger for this module
 logger = logging.getLogger(__name__)
+
+
+def _create_filter(name: str, expression: str) -> Filter:
+    """
+    Create a filter spec, marking it as deferred if its name matches one of the
+    patterns in `DEFERRED_FILTERS`.
+
+    Parameters
+    ----------
+    name : str
+        The name of the filter.
+
+    expression : str
+        The expression of the filter.
+
+    Returns
+    -------
+    Filter
+        The filter spec.
+    """
+
+    deferred = any(fnmatch(name, p) for p in DEFERRED_FILTERS)
+    return Filter(name=name, expression=expression, deferred=deferred)
 
 
 def create_filters_and_weights_spec(
@@ -73,7 +98,7 @@ def create_filters_and_weights_spec(
         FiltersAndWeights(
             **shared_kwargs,
             variation="nominal",
-            filters=[Filter(name=k, expression=v) for k, v in filters.items()],
+            filters=[_create_filter(k, v) for k, v in filters.items()],
             weights=[Weight(name=k, expression=v) for k, v in weights.items()],
         )
     )
@@ -104,8 +129,7 @@ def create_filters_and_weights_spec(
                 **shared_kwargs,
                 variation=variation.name,
                 filters=[
-                    Filter(name=k, expression=v)
-                    for k, v in varied_filters.items()
+                    _create_filter(k, v) for k, v in varied_filters.items()
                 ],
                 weights=[
                     Weight(name=k, expression=v)

@@ -105,9 +105,8 @@ class TestGraphsToSpecs:
         by_type = _specs_by_type(specs)
         assert set(by_type) == {
             "InputFilesNode",
+            "DefineNode",
             "FilterNode",
-            "WeightNode",
-            "WeightProductNode",
             "HistogramNode",
             "WriteHistogramsNode",
         }
@@ -141,17 +140,23 @@ class TestGraphsToSpecs:
             "files": {"main": ["ds1.root"]},
         }
 
-    def test_graphs_to_specs_filter_weight_and_product_specs(self, hist_graphs):
+    def test_graphs_to_specs_filter_and_define_specs(self, hist_graphs):
         by_type = _specs_by_type(serialization.graphs_to_specs(hist_graphs))
         assert by_type["FilterNode"][0]["spec"] == {
             "name": "f",
             "expression": "x > 0",
+            "deferred": False,
         }
-        assert by_type["WeightNode"][0]["spec"] == {
-            "name": "w",
-            "expression": "2.0",
-        }
-        assert by_type["WeightProductNode"][0]["spec"] == {"weights": ["w"]}
+        columns = by_type["DefineNode"][0]["spec"]["columns"]
+        weight_names = [n for n in columns if n.startswith("__weight_w__")]
+        assert len(weight_names) == 1
+        assert columns[weight_names[0]] == "2.0"
+        assert [n for n in columns if n.startswith("__total_weight__")]
+
+    def test_graphs_to_specs_histogram_carries_weight_column(self, hist_graphs):
+        by_type = _specs_by_type(serialization.graphs_to_specs(hist_graphs))
+        for node in by_type["HistogramNode"]:
+            assert node["spec"]["weight_column"].startswith("__total_weight__")
 
     def test_graphs_to_specs_histogram_spec_content(
         self, hist_graphs, tmp_path
@@ -164,7 +169,8 @@ class TestGraphsToSpecs:
             and n["spec"]["dataset"] == "ds1"
             and n["spec"]["variation"] == "nominal"
         )
-        assert {k: v for k, v in pt_nominal.items() if k != "output_file"} == {
+        omitted = {"output_file", "weight_column"}
+        assert {k: v for k, v in pt_nominal.items() if k not in omitted} == {
             "campaign": "c",
             "channel": "ch",
             "category": "cat",

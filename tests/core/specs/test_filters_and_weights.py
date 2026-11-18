@@ -84,6 +84,42 @@ class TestCreateFiltersAndWeightsSpec:
         assert [(f.name, f.expression) for f in spec.filters] == [("f1", "x>0")]
         assert [(w.name, w.expression) for w in spec.weights] == [("w1", "1.5")]
 
+    def test_filters_matching_deferred_patterns_are_deferred(
+        self, insts, set_variations
+    ):
+        set_variations(make_variation("v", suffix="sfx"))
+        nominal, varied = create_filters_and_weights_spec(
+            **insts,
+            filters_fn=_make_fn(
+                {
+                    "f": "1",
+                    "clf_bb_tautau": "2",
+                    "tau_id_vs_jet": "3",
+                    "tau_antiid_vs_jet": "4",
+                }
+            ),
+            weights_fn=_make_fn({}),
+        )
+        assert {f.name: f.deferred for f in nominal.filters} == {
+            "f": False,
+            "clf_bb_tautau": True,
+            "tau_id_vs_jet": True,
+            "tau_antiid_vs_jet": True,
+        }
+        assert {f.name: f.deferred for f in varied.filters} == {
+            "f_sfx": False,
+            "clf_bb_tautau_sfx": True,
+            "tau_id_vs_jet_sfx": False,
+            "tau_antiid_vs_jet_sfx": False,
+        }
+
+    def test_deferred_filter_patterns_are_defined_in_filters_module(self):
+        from xyh.filters import DEFERRED_FILTERS
+
+        assert "clf_*" in DEFERRED_FILTERS
+        assert "tau_id_vs_jet" in DEFERRED_FILTERS
+        assert "tau_antiid_vs_jet" in DEFERRED_FILTERS
+
     def test_filter_and_weight_factories_receive_all_instances(
         self, insts, set_variations
     ):

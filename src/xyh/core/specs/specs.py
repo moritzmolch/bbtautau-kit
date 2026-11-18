@@ -158,10 +158,16 @@ class Filter(Spec):
 
     expression : str
         The expression defining the filter condition.
+
+    deferred : bool
+        Whether the filter is placed at the end of the filter chain, after all
+        non-deferred filters, to maximize the sharing of the common filter
+        prefix between contexts. Default: `False`.
     """
 
     name: str
     expression: str
+    deferred: bool = False
 
     def __repr__(self) -> str:
         attributes = ", ".join(
@@ -206,26 +212,43 @@ class Weight(Spec):
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
-class WeightProduct(Spec):
+class Defines(Spec):
     """
-    Specification for building the total weight by multiplying a list of
-    individual weights.
+    Specification of columns that are defined on an `RDataFrame` object.
+
+    The columns are normalized to be sorted by name and free of duplicates, so
+    that equal sets of columns result in equal specs.
 
     Attributes
     ----------
-    weights : list[Weight]
-        The list of individual weights to be multiplied together.
+    columns : tuple[tuple[str, str], ...]
+        The columns as pairs of name and expression.
+
+    Raises
+    ------
+    ValueError
+        If a column name is defined with different expressions.
     """
 
-    weights: list[Weight]
+    columns: tuple[tuple[str, str], ...]
+
+    def __post_init__(self):
+        # Deduplicate and sort the columns by name
+        columns = tuple(sorted({(n, e) for n, e in self.columns}))
+
+        # Check that every column name has exactly one expression
+        names = [n for n, _ in columns]
+        duplicates = sorted({n for n in names if names.count(n) > 1})
+        if duplicates:
+            raise ValueError(
+                "Columns are defined with different expressions: "
+                + ", ".join(duplicates)
+            )
+        object.__setattr__(self, "columns", columns)
 
     def __repr__(self) -> str:
-        attributes = ", ".join(
-            [
-                f"weights=<{', '.join(w.name for w in self.weights)}>",
-            ]
-        )
-        return f"{self.__class__.__name__}<{attributes}>"
+        names = ", ".join(n for n, _ in self.columns)
+        return f"{self.__class__.__name__}<columns=<{names}>>"
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
@@ -355,12 +378,17 @@ class Histogram(Spec):
 
     bin_edges : list[int | float]
         List of bin edges for the histogram.
+
+    weight_column : str | None
+        Name of the column holding the event weight. It is set by the graph
+        builder. Default: `None`.
     """
 
     binning: Binning
     dataset: str
     process: str
     variation: str
+    weight_column: str | None = None
 
     def __repr__(self) -> str:
         attributes = ", ".join(
@@ -408,6 +436,14 @@ class Snapshot(Spec):
     columns : list[str] | None
         Column patterns to be written to the snapshot. `None` writes all
         columns.
+
+    total_weight_column : str | None
+        Name of the column holding the total event weight of the context. It is
+        written to the snapshot as `__total_weight`. Default: `None`.
+
+    weight_columns : tuple[tuple[str, str], ...]
+        Pairs of weight name and name of the column holding the weight. The
+        columns are written to the snapshot as `__weight_<name>`. Default: `()`.
     """
 
     campaign: str
@@ -417,6 +453,8 @@ class Snapshot(Spec):
     process: str
     variation: str
     columns: list[str] | None = None
+    total_weight_column: str | None = None
+    weight_columns: tuple[tuple[str, str], ...] = ()
 
     def __repr__(self) -> str:
         attributes = ", ".join(

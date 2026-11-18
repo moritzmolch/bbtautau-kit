@@ -10,6 +10,15 @@ from .jets import bb_pair, jet_vetomap
 from .leptons import ll_pair
 from .triggers import triggers
 
+# Name patterns of filters that are placed at the end of the filter chain.
+# These filters (the classifier output class selection and the tau ID
+# selection, which is replaced by the anti-ID selection in the fake factor
+# variation) are independent of all other filters, i.e. no other filter guards
+# against invalid values for them. Moving them to the end of the chain
+# maximizes the sharing of the common filter prefix between categories and
+# variations without changing the selection.
+DEFERRED_FILTERS = ("clf_*", "tau_id_vs_jet", "tau_antiid_vs_jet")
+
 
 @Wrapper.wrap
 def default_filters(self) -> OrderedDict[str, str]:

@@ -12,9 +12,8 @@ def test_node_init_invalid_operation_raises_value_error(make_filter):
     "operation",
     [
         "input_files",
+        "define",
         "filter",
-        "weight",
-        "weight_product",
         "histogram",
         "write_histograms",
         "snapshot",
@@ -52,7 +51,7 @@ def test_node_hash_different_data_differs(make_filter):
 def test_node_hash_different_operation_differs(make_filter):
     data = make_filter()
     a = Node(operation="filter", data=data)
-    b = Node(operation="weight", data=data)
+    b = Node(operation="define", data=data)
     assert a.hash != b.hash
 
 

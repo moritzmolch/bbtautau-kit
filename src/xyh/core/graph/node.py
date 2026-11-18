@@ -8,9 +8,8 @@ from xyh.core.specs.specs import Spec
 
 _operations = {
     "input_files",
+    "define",
     "filter",
-    "weight",
-    "weight_product",
     "histogram",
     "write_histograms",
     "snapshot",

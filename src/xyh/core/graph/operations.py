@@ -15,9 +15,16 @@ from xyh.core.graph.node import Node
 # Set up logging
 logger = logging.getLogger(__name__)
 
-# Weight prefix to prepend to the name of weight columns
+# Prefix of the weight columns and name of the total weight column in snapshots
 WEIGHT_PREFIX = "__weight_"
 TOTAL_WEIGHT_NAME = "__total_weight"
+
+# Pattern of internal columns holding the (hashed) weights of the dataset.
+# They are shared between all contexts of a dataset and are never written to
+# snapshots.
+INTERNAL_COLUMN_PATTERN = re.compile(
+    r"^(__weight_.+__[0-9a-f]{10}|__total_weight__[0-9a-f]{10})$"
+)
 
 
 def _get_single_parent(node: Node) -> Node:
@@ -255,20 +262,71 @@ def filter(
     return Artifacts(data_frame=data_frame)
 
 
-def weight(
+def _order_defines(
+    columns: tuple[tuple[str, str], ...],
+) -> list[tuple[str, str]]:
+    """
+    Order column definitions such that columns come after the columns they use.
+
+    The columns of a `Defines` spec are sorted by name, which does not respect
+    dependencies between them (e.g. a total weight built from weight columns).
+    A column depends on another column of the set if the name of the latter
+    occurs in its expression. Columns without dependencies between them keep
+    their order.
+
+    Parameters
+    ----------
+    columns : tuple[tuple[str, str], ...]
+        Pairs of column name and expression.
+
+    Returns
+    -------
+    list[tuple[str, str]]
+        The columns in an order that can be defined sequentially.
+
+    Raises
+    ------
+    ValueError
+        If the columns depend on each other cyclically.
+    """
+
+    ordered: list[tuple[str, str]] = []
+    pending = list(columns)
+    while pending:
+        # Columns whose dependencies are all defined already
+        names = {n for n, _ in pending}
+        ready = [
+            (n, e)
+            for n, e in pending
+            if not any(o != n and o in e for o in names)
+        ]
+        if not ready:
+            raise ValueError(
+                "Cyclic dependencies between columns: "
+                + ", ".join(sorted(names))
+            )
+        ordered.extend(ready)
+        pending = [c for c in pending if c not in ready]
+
+    return ordered
+
+
+def define(
     node: Node,
     artifacts: dict[str, Artifacts],
 ) -> Artifacts:
     """
-    Declare a weight on an `RDataFrame` object.
+    Define columns on an `RDataFrame` object.
 
-    The weight is defined to the `RDataFrame` and the modified `RDataFrame` is
-    stored as an artifact.
+    The columns are defined on the `RDataFrame` and the modified `RDataFrame`
+    is stored as an artifact. `RDataFrame` evaluates defined columns lazily and
+    caches them per entry, so each column is computed at most once per event,
+    and only if a downstream branch uses it.
 
     Parameters
     ----------
     node : Node
-        The `"weight"` operation node that is being processed.
+        The `"define"` operation node that is being processed.
 
     artifacts: dict[str, Artifacts]
         The artifacts from parent nodes with the parent node hashes as keys.
@@ -283,65 +341,10 @@ def weight(
     logger.debug(
         "\n".join(
             [
-                "Declare weight on data frame",
-                f"    node:          {node.hash}",
-                f"    parents:       {[p.hash for p in node.parents]}",
-                f"    name:          {node.data.name}",
-                f"    prefixed name: {WEIGHT_PREFIX}{node.data.name}",
-                f"    expression:    {node.data.expression}",
-            ]
-        )
-    )
-
-    # Assert that the node has exactly one parent and get that parent node
-    parent = _get_single_parent(node)
-
-    # Get the data frame and define the weight on it. A custom weight prefix
-    # reduces the risk of collisions with existing column names.
-    data_frame = artifacts[parent.hash].data_frame
-    ensure_declared(node.data.expression)
-    data_frame = data_frame.Define(
-        f"{WEIGHT_PREFIX}{node.data.name}",
-        node.data.expression,
-    )
-
-    return Artifacts(data_frame=data_frame)
-
-
-def weight_product(
-    node: Node,
-    artifacts: dict[str, Artifacts],
-) -> Artifacts:
-    """
-    Produce a total weight column by multiplying all weights declared in the
-    node data.
-
-    The total weight is defined on the `RDataFrame` and the modified
-    `RDataFrame` is stored as an artifact.
-
-    Parameters
-    ----------
-    node : Node
-        The `"weight_product"` operation node that is being processed.
-
-    artifacts: dict[str, Artifacts]
-        The artifacts from parent nodes with the parent node hashes as keys.
-
-    Returns
-    -------
-    Artifacts
-        The artifacts containing the modified `RDataFrame`.
-    """
-
-    # Log context of the node
-    logger.debug(
-        "\n".join(
-            [
-                "Declare weight on data frame",
+                "Define columns on data frame",
                 f"    node:       {node.hash}",
                 f"    parents:    {[p.hash for p in node.parents]}",
-                f"    weights:    {[f'{WEIGHT_PREFIX}{w.name}' for w in node.data.weights]}",
-                f"    total name: {TOTAL_WEIGHT_NAME}",
+                f"    columns:    {[n for n, _ in node.data.columns]}",
             ]
         )
     )
@@ -349,29 +352,11 @@ def weight_product(
     # Assert that the node has exactly one parent and get that parent node
     parent = _get_single_parent(node)
 
-    # Get the data frame from the parent
+    # Declare helper functions of the expressions and define the columns
     data_frame = artifacts[parent.hash].data_frame
-
-    # Get the weight columns to multiply and check that they are present in the
-    # data frame
-    weight_columns = [
-        f"{WEIGHT_PREFIX}{weight.name}" for weight in node.data.weights
-    ]
-    if not set(weight_columns).issubset(
-        str(c) for c in data_frame.GetColumnNames()
-    ):
-        raise ValueError(
-            "Not all weight columns are present in the data frame: "
-            + ", ".join(weight_columns)
-        )
-
-    # Define the weight expression and declare the total weight calculation
-    weight_expression = "1"
-    if len(weight_columns) > 0:
-        weight_expression = " * ".join(weight_columns)
-    else:
-        logger.debug("No weight columns found, setting total weight to 1")
-    data_frame = data_frame.Define(TOTAL_WEIGHT_NAME, weight_expression)
+    for name, expression in _order_defines(node.data.columns):
+        ensure_declared(expression)
+        data_frame = data_frame.Define(name, expression)
 
     return Artifacts(data_frame=data_frame)
 
@@ -422,6 +407,10 @@ def histogram(
     # Get the data frame from the parent
     data_frame = artifacts[parent.hash].data_frame
 
+    # The builder sets the column holding the event weight
+    if node.data.weight_column is None:
+        raise ValueError(f"Histogram node {node.hash} has no weight column.")
+
     # Define custom expression as column if provided
     column = node.data.binning.variable
     if (
@@ -444,7 +433,7 @@ def histogram(
             np.array(node.data.binning.bin_edges, dtype=float),
         ),
         column,
-        TOTAL_WEIGHT_NAME,
+        node.data.weight_column,
     )
 
     return Artifacts(
@@ -506,6 +495,16 @@ def snapshot(
         os.makedirs(parent_dir, exist_ok=True)
         logger.debug(f"Created directory {parent_dir}")
 
+    # Define the total weight and the individual weights of this context as
+    # branch-local columns with their conventional names. Branch-local defines
+    # with equal names in sibling branches do not interfere with each other.
+    if node.data.total_weight_column is not None:
+        data_frame = data_frame.Define(
+            TOTAL_WEIGHT_NAME, node.data.total_weight_column
+        )
+    for name, column in node.data.weight_columns:
+        data_frame = data_frame.Define(f"{WEIGHT_PREFIX}{name}", column)
+
     # Columns from friend trees are listed as "<tree>.<column>", which
     # Snapshot would save as "<tree>_<column>". They can be accessed by their
     # plain name, so strip the prefix to keep the original column names. If
@@ -517,6 +516,9 @@ def snapshot(
         node.data.columns,
         node.data.channel,
     )
+
+    # Exclude the internal columns of the shared weights
+    columns = [c for c in columns if INTERNAL_COLUMN_PATTERN.match(c) is None]
 
     # Columns that are not available for this particular sample (e.g. a
     # missing friend or branch) are ignored instead of failing the snapshot.
@@ -769,9 +771,8 @@ def write_binning(
 # Dictionary mapping an operation name to its corresponding function
 _operations: dict[str, Callable[[Node, dict[str, Artifacts]], Artifacts]] = {
     "input_files": input_files,
+    "define": define,
     "filter": filter,
-    "weight": weight,
-    "weight_product": weight_product,
     "histogram": histogram,
     "write_histograms": write_histograms,
     "snapshot": snapshot,

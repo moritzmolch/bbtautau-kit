@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 from xyh.core.specs.specs import (
     Binning,
     Dataset,
@@ -5,8 +7,12 @@ from xyh.core.specs.specs import (
     Histogram,
     Spec,
     Weight,
-    WeightProduct,
 )
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class _Group(Spec):
+    weights: list[Weight]
 
 
 def _binning(edges=(0.0, 1.0)):
@@ -54,20 +60,17 @@ def test_digest_dict_of_lists_field_is_content_based():
 
 def test_digest_list_of_nested_specs_is_order_sensitive():
     w1, w2 = Weight(name="a", expression="1"), Weight(name="b", expression="2")
-    assert (
-        WeightProduct(weights=[w1, w2]).digest
-        != WeightProduct(weights=[w2, w1]).digest
-    )
+    assert _Group(weights=[w1, w2]).digest != _Group(weights=[w2, w1]).digest
 
 
 def test_digest_nested_spec_enters_through_its_own_digest():
     w = Weight(name="a", expression="1")
-    product = WeightProduct(weights=[w])
+    product = _Group(weights=[w])
 
     # Replace the cached digest of the nested spec: the parent digest must
     # follow it, which shows that the nested digest is used
     before = product.digest
-    fresh = WeightProduct(weights=[w])
+    fresh = _Group(weights=[w])
     w.__dict__["digest"] = "forced"
     assert fresh.digest != before
 

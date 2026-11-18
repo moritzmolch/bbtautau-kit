@@ -63,7 +63,6 @@ SEARCH_FIELDS = (
 LABEL_FIELDS = {
     "InputFilesNode": ("dataset", "channel", "campaign"),
     "FilterNode": ("name",),
-    "WeightsNode": ("name",),
     "HistogramNode": ("variable", "variation"),
     "SnapshotNode": ("variation", "category"),
 }
@@ -160,18 +159,28 @@ class GraphIndex:
             for i in path
             if self.nodes[i]["type"] == "FilterNode"
         ]
-        weights = [
-            self.nodes[i]["spec"]["expression"]
+        # The weight columns are defined once per dataset on the define node.
+        # The total weight of the node's context is the product of the weight
+        # columns referenced by its total weight column.
+        columns = {
+            n: e
             for i in path
-            if self.nodes[i]["type"] == "WeightsNode"
-        ]
+            if self.nodes[i]["type"] == "DefineNode"
+            for n, e in self.nodes[i]["spec"]["columns"].items()
+        }
+        spec = self.nodes[node_id]["spec"]
+        total = columns.get(
+            spec.get("weight_column") or spec.get("total_weight_column"), ""
+        )
+        for name, expression in columns.items():
+            total = total.replace(name, f"({expression})")
         return {
             **self.summary(node_id),
             "spec": self.nodes[node_id]["spec"],
             "path": chain,
             "n_parents": len(self.parents[node_id]),
             "selection": " && ".join(f"({e})" for e in filters),
-            "weight": " * ".join(f"({e})" for e in weights),
+            "weight": total,
             "descendants": self.descendant_counts(node_id),
         }
 

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from networkx import (
@@ -11,10 +12,12 @@ from networkx import (
 from xyh.core.graph.node import Node, Output
 from xyh.core.specs.specs import (
     Context,
+    Defines,
+    Filter,
     HistogramsOutput,
     Snapshot,
     Spec,
-    WeightProduct,
+    Weight,
 )
 from xyh.core.specs.storage import SpecsStorage
 
@@ -121,155 +124,313 @@ def build_graph_from_leaf_nodes(
     return graph
 
 
-def _build_context_nodes_for_filters_and_weights_operations(
-    context: Context,
-    specs_storage: SpecsStorage,
-    registry: _NodeRegistry | None = None,
-) -> Node:
+@dataclass(frozen=True)
+class _ContextWeights:
     """
-    Build chain of nodes from input file loading, filter operations, and weight
-    calculations for a given `context`.
+    Weight columns of an analysis context.
 
-    The function returns the last node of the constructed chain, which can be
-    used as parent for subsequent steps.
+    Attributes
+    ----------
+    weight_columns : tuple[tuple[str, str], ...]
+        Pairs of weight name and name of the column holding the weight.
+
+    total_weight_column : str
+        Name of the column holding the product of all weights of the context.
+
+    defines : tuple[tuple[str, str], ...]
+        Pairs of column name and expression of all columns that have to be
+        defined for the context: the weight columns and the total weight
+        column.
+    """
+
+    weight_columns: tuple[tuple[str, str], ...]
+    total_weight_column: str
+    defines: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class _ContextChain:
+    """
+    Result of building the shared part of the chain for a context.
+
+    Attributes
+    ----------
+    context : Context
+        The analysis context.
+
+    node : Node
+        The last filter node of the context. If the context has no filters, it
+        is the node the filters would hang from.
+
+    weights : _ContextWeights | None
+        The weight columns of the context, `None` if no weights are defined.
+    """
+
+    context: Context
+    node: Node
+    weights: _ContextWeights | None
+
+
+def _weight_column_name(weight: Weight) -> str:
+    """
+    Get the name of the column holding a weight.
+
+    The name contains a hash of the expression, so that weights with equal
+    names but different expressions in different contexts of a dataset never
+    collide.
 
     Parameters
     ----------
-    context : Context
-        The context of the graph, including campaign, channel, category,
-        dataset, process, and variation.
-
-    specs_storage : SpecsStorage
-        The storage containing specifications for datasets, filters, weights,
-        and histograms.
-
-    registry : _NodeRegistry
-        The registry used to share identical nodes between contexts. If
-        `None`, a new registry is created.
+    weight : Weight
+        The weight spec.
 
     Returns
     -------
-    Node
-        The last node in the chain of operations, which can be used as a parent
-        for subsequent nodes in the graph.
+    str
+        The column name `__weight_{name}__{hash}`.
     """
 
-    # Create the input file node
-    if registry is None:
-        registry = _NodeRegistry()
-    dataset_spec = specs_storage.get_dataset_spec(context)
-    n = registry.node("input_files", dataset_spec)
-
-    # Create filter nodes
-    for filter_spec in specs_storage.get_filters_specs(context):
-        n = registry.node("filter", filter_spec, (n,))
-
-    # Create the weight nodes
-    weights_spec = specs_storage.get_weights_specs(context)
-    for weight_spec in weights_spec:
-        n = registry.node("weight", weight_spec, (n,))
-
-    # Create the total weight multiplication node
-    n = registry.node(
-        "weight_product", WeightProduct(weights=weights_spec), (n,)
-    )
-
-    return n
+    digest = hashlib.sha256(weight.expression.encode()).hexdigest()[:10]
+    return f"__weight_{weight.name}__{digest}"
 
 
-def _build_context_nodes_for_histograms(
+def _get_context_weights(
     context: Context,
-    spec_storage: SpecsStorage,
-    variables: list[str] | None,
-    registry: _NodeRegistry | None = None,
-) -> list[Node]:
+    specs_storage: SpecsStorage,
+) -> _ContextWeights:
     """
-    Build chain of nodes from input file loading, filter operations, weight
-    calculations, and histogram creation for a given `context`.
+    Get the weight columns of a context.
 
-    The function returns the leaf nodes of the constructed chain, which can be
-    used as parent for subsequent steps.
+    The total weight column is named after the ordered list of its weight
+    columns, so that contexts with identical weights share it. Without weights
+    the total weight is `1.0`.
 
     Parameters
     ----------
     context : Context
-        The context of the graph, including campaign, channel, category,
-        dataset, process, and variation.
+        The analysis context.
 
     specs_storage : SpecsStorage
-        The storage containing specifications for datasets, filters, weights,
-        and histograms.
+        The storage containing the weights specs.
+
+    Returns
+    -------
+    _ContextWeights
+        The weight columns and column definitions of the context.
+    """
+
+    # Name the weight columns after their expressions
+    weights = specs_storage.get_weights_specs(context)
+    weight_columns = tuple((w.name, _weight_column_name(w)) for w in weights)
+    columns = [column for _, column in weight_columns]
+
+    # Name the total weight column after the ordered weight columns
+    total_expression = " * ".join(columns) if columns else "1.0"
+    digest = hashlib.sha256(" * ".join(columns).encode()).hexdigest()[:10]
+    total_column = f"__total_weight__{digest}"
+
+    defines = tuple(
+        (column, w.expression)
+        for w, column in zip(weights, columns, strict=True)
+    ) + ((total_column, total_expression),)
+
+    return _ContextWeights(
+        weight_columns=weight_columns,
+        total_weight_column=total_column,
+        defines=defines,
+    )
+
+
+def _order_filters(filters: list[Filter]) -> list[Filter]:
+    """
+    Order filters such that deferred filters come last.
+
+    The relative order of the non-deferred and of the deferred filters is
+    preserved.
+
+    Parameters
+    ----------
+    filters : list[Filter]
+        The filter specs in configuration order.
+
+    Returns
+    -------
+    list[Filter]
+        The non-deferred filters followed by the deferred filters.
+    """
+
+    return [f for f in filters if not f.deferred] + [
+        f for f in filters if f.deferred
+    ]
+
+
+def _build_dataset_chains(
+    contexts: list[Context],
+    specs_storage: SpecsStorage,
+    registry: _NodeRegistry,
+    with_weights: bool,
+) -> list[_ContextChain]:
+    """
+    Build the chains of input file, define, and filter nodes for contexts.
+
+    The contexts are grouped by their dataset. Each dataset gets one input
+    files node and, if `with_weights` is set, one define node holding the union
+    of the weight columns of all its contexts. The filter chain of each context
+    hangs from this shared node, so the weights are defined once per dataset
+    and evaluated at most once per event.
+
+    Parameters
+    ----------
+    contexts : list[Context]
+        The analysis contexts.
+
+    specs_storage : SpecsStorage
+        The storage containing specifications for datasets, filters, and
+        weights.
+
+    registry : _NodeRegistry
+        The registry used to share identical nodes between contexts.
+
+    with_weights : bool
+        Whether to define the weight columns. If `False`, no define node is
+        created.
+
+    Returns
+    -------
+    list[_ContextChain]
+        One entry per context, in the order of `contexts`.
+    """
+
+    # First pass: group the contexts by dataset and collect their weights
+    dataset_specs = {}
+    dataset_contexts: dict[str, list[int]] = {}
+    weights: list[_ContextWeights | None] = []
+    for index, context in enumerate(contexts):
+        dataset_spec = specs_storage.get_dataset_spec(context)
+        dataset_specs[dataset_spec.digest] = dataset_spec
+        dataset_contexts.setdefault(dataset_spec.digest, []).append(index)
+        weights.append(
+            _get_context_weights(context, specs_storage)
+            if with_weights
+            else None
+        )
+
+    # Second pass: build the shared nodes and the filter chains
+    parents: dict[int, Node] = {}
+    for digest, indices in dataset_contexts.items():
+        n = registry.node("input_files", dataset_specs[digest])
+
+        # Define the union of the weight columns of the dataset
+        defines: list[tuple[str, str]] = []
+        for i in indices:
+            context_weights = weights[i]
+            if context_weights is not None:
+                defines.extend(context_weights.defines)
+        if defines:
+            n = registry.node("define", Defines(columns=tuple(defines)), (n,))
+
+        # Create the filter nodes of each context, deferred filters last
+        for i in indices:
+            node = n
+            filters = _order_filters(
+                specs_storage.get_filters_specs(contexts[i])
+            )
+            for filter_spec in filters:
+                node = registry.node("filter", filter_spec, (node,))
+            parents[i] = node
+
+    return [
+        _ContextChain(context=c, node=parents[i], weights=weights[i])
+        for i, c in enumerate(contexts)
+    ]
+
+
+def _build_context_nodes_for_histograms(
+    chain: _ContextChain,
+    spec_storage: SpecsStorage,
+    variables: list[str] | None,
+    registry: _NodeRegistry,
+) -> list[Node]:
+    """
+    Build the histogram nodes for a context.
+
+    Parameters
+    ----------
+    chain : _ContextChain
+        The context together with the last node of its filter chain and its
+        weights.
+
+    spec_storage : SpecsStorage
+        The storage containing specifications for histograms.
+
+    variables : list[str] | None
+        The variables for which histograms are created. If `None`, all
+        variables of the context are used.
+
+    registry : _NodeRegistry
+        The registry used to share identical nodes between contexts.
 
     Returns
     -------
     list[Node]
-        The leaf nodes in the chain of operations, which can be used as parents
-        for subsequent nodes in the graph.
+        The histogram nodes of the context.
     """
 
-    # Construct the chain of nodes for input files, filters, and weights
-    if registry is None:
-        registry = _NodeRegistry()
-    n = _build_context_nodes_for_filters_and_weights_operations(
-        context=context,
-        specs_storage=spec_storage,
-        registry=registry,
-    )
+    # Histograms need the total weight column
+    if chain.weights is None:
+        raise ValueError("Histograms require the weights of the context.")
 
-    # Create the histogram nodes
-    leaf_nodes = []
+    # Create the histogram nodes carrying the weight column
     if variables is None:
-        variables = spec_storage.get_variables(context)
-    for variable in variables:
-        histogram_spec = spec_storage.get_histogram_spec(context, variable)
-        leaf_nodes.append(registry.node("histogram", histogram_spec, (n,)))
-
-    return leaf_nodes
+        variables = spec_storage.get_variables(chain.context)
+    return [
+        registry.node(
+            "histogram",
+            replace(
+                spec_storage.get_histogram_spec(chain.context, variable),
+                weight_column=chain.weights.total_weight_column,
+            ),
+            (chain.node,),
+        )
+        for variable in variables
+    ]
 
 
 def _build_context_nodes_for_snapshot(
-    context: Context,
-    spec_storage: SpecsStorage,
+    chain: _ContextChain,
     columns: list[str] | None,
     output_dir: Path,
-    registry: _NodeRegistry | None = None,
+    registry: _NodeRegistry,
 ) -> Node:
     """
-    Build chain of nodes from input file loading, filter operations, weight
-    calculations, and snapshot creation for a given `context`.
-
-    The function returns the leaf nodes of the constructed chain, which can be
-    used as parent for subsequent steps.
+    Build the snapshot node for a context.
 
     Parameters
     ----------
-    context : Context
-        The context of the graph, including campaign, channel, category,
-        dataset, process, and variation.
+    chain : _ContextChain
+        The context together with the last node of its filter chain and its
+        weights.
 
-    specs_storage : SpecsStorage
-        The storage containing specifications for datasets, filters, weights,
-        and snapshots.
+    columns : list[str] | None
+        The columns written to the snapshot. `None` writes all columns.
 
     output_dir : Path
         The directory where the generated snapshots will be saved. The save path
         is `snapshot_dir/{campaign}/{channel}__{category}/{process}__{dataset}__{variation}.root`.
 
+    registry : _NodeRegistry
+        The registry used to share identical nodes between contexts.
+
     Returns
     -------
-    list[Node]
-        The leaf nodes in the chain of operations, which can be used as parents
-        for subsequent nodes in the graph.
+    Node
+        The snapshot node.
     """
 
-    # Construct the chain of nodes for input files, filters, and weights
-    if registry is None:
-        registry = _NodeRegistry()
-    n = _build_context_nodes_for_filters_and_weights_operations(
-        context=context,
-        specs_storage=spec_storage,
-        registry=registry,
-    )
+    # Snapshots need the weight columns
+    if chain.weights is None:
+        raise ValueError("Snapshots require the weights of the context.")
+    context = chain.context
 
     # Construct snapshot data and output objects
     data = Snapshot(
@@ -280,6 +441,8 @@ def _build_context_nodes_for_snapshot(
         process=context.process,
         variation=context.variation,
         columns=columns,
+        total_weight_column=chain.weights.total_weight_column,
+        weight_columns=chain.weights.weight_columns,
     )
     outputs = {
         "snapshot_file": Output(
@@ -292,10 +455,7 @@ def _build_context_nodes_for_snapshot(
         )
     }
 
-    # Create the snapshot node
-    n = registry.node("snapshot", data, (n,), outputs)
-
-    return n
+    return registry.node("snapshot", data, (chain.node,), outputs)
 
 
 def build_histograms_graph(
@@ -339,11 +499,15 @@ def build_histograms_graph(
     all_leaf_nodes = []
     registry = _NodeRegistry()
 
-    # Iterate over each context to build the corresponding nodes
-    for context in contexts:
-        # Build the chain of nodes for the current context
+    # Build the shared input, define, and filter nodes of all contexts
+    chains = _build_dataset_chains(
+        contexts, spec_storage, registry, with_weights=True
+    )
+
+    # Iterate over each context to build the corresponding leaf nodes
+    for chain in chains:
         leaf_nodes = _build_context_nodes_for_histograms(
-            context=context,
+            chain=chain,
             spec_storage=spec_storage,
             variables=variables,
             registry=registry,
@@ -441,13 +605,16 @@ def build_snapshots_graph(
     all_leaf_nodes = []
     registry = _NodeRegistry()
 
-    # Iterate over each context to build the corresponding nodes
-    for context in contexts:
-        # Build the chain of nodes for the current context
+    # Build the shared input, define, and filter nodes of all contexts
+    chains = _build_dataset_chains(
+        contexts, spec_storage, registry, with_weights=True
+    )
+
+    # Iterate over each context to build the corresponding leaf nodes
+    for chain in chains:
         leaf_node = _build_context_nodes_for_snapshot(
-            context=context,
+            chain=chain,
             columns=columns,
-            spec_storage=spec_storage,
             output_dir=output_dir,
             registry=registry,
         )
@@ -529,13 +696,14 @@ def build_binning_graph(
 
     all_leaf_nodes = []
     registry = _NodeRegistry()
-    for context in contexts:
-        # Construct the chain of nodes for input files, filters, and weights
-        n = _build_context_nodes_for_filters_and_weights_operations(
-            context=context,
-            specs_storage=spec_storage,
-            registry=registry,
-        )
+
+    # Binning takes unweighted values, so no weights are defined
+    chains = _build_dataset_chains(
+        contexts, spec_storage, registry, with_weights=False
+    )
+    for chain in chains:
+        context = chain.context
+        n = chain.node
 
         # Create one binning node per variable
         for variable in (

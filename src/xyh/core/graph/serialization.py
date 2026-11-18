@@ -10,9 +10,8 @@ from xyh.core.specs.specs import Histogram
 # Node type names written to the graph specs for each operation
 _TYPE_NAMES = {
     "input_files": "InputFilesNode",
+    "define": "DefineNode",
     "filter": "FilterNode",
-    "weight": "WeightNode",
-    "weight_product": "WeightProductNode",
     "histogram": "HistogramNode",
     "snapshot": "SnapshotNode",
     "binning": "BinningNode",
@@ -78,10 +77,14 @@ def _node_spec(node: Node, graph: DiGraph) -> dict:
     match node.operation:
         case "input_files":
             return asdict(data)
-        case "filter" | "weight":
-            return {"name": data.name, "expression": data.expression}
-        case "weight_product":
-            return {"weights": [w.name for w in data.weights]}
+        case "filter":
+            return {
+                "name": data.name,
+                "expression": data.expression,
+                "deferred": data.deferred,
+            }
+        case "define":
+            return {"columns": dict(data.columns)}
         case "histogram" | "binning":
             spec = {
                 "campaign": data.binning.campaign,
@@ -106,6 +109,7 @@ def _node_spec(node: Node, graph: DiGraph) -> dict:
                 write_node.data.output_dir,
             )
             spec["hist_path"] = _histogram_key(data)
+            spec["weight_column"] = data.weight_column
             return spec
         case "snapshot":
             spec = asdict(data)
