@@ -304,3 +304,86 @@ class TestCreateFiltersAndWeightsSpecs:
         specs = self._run()
         assert len(specs) == 6
         assert {s.variation for s in specs} == {"nominal", "v"}
+
+
+class TestSpecInterning:
+    def test_interner_returns_identical_objects_for_equal_input(self):
+        interner = module._SpecInterner()
+        a = interner.filters({"f": "x > 0"})
+        b = interner.filters({"f": "x > 0"})
+        assert a[0] is b[0]
+        assert (
+            interner.weights({"w": "1"})[0] is interner.weights({"w": "1"})[0]
+        )
+
+    def test_interner_distinguishes_expressions_and_names(self):
+        interner = module._SpecInterner()
+        a, b, c = (
+            interner.filters({"f": "x > 0"})[0],
+            interner.filters({"f": "x > 1"})[0],
+            interner.filters({"g": "x > 0"})[0],
+        )
+        assert len({id(a), id(b), id(c)}) == 3
+
+    def test_interner_marks_deferred_filters_by_name_pattern(self):
+        interner = module._SpecInterner()
+        deferred, regular = interner.filters({"clf_sig": "a", "trigger": "b"})
+        assert deferred.deferred is True
+        assert regular.deferred is False
+
+    def test_create_specs_share_filter_objects_across_contexts(
+        self, insts, set_variations
+    ):
+        set_variations(make_variation("v"))
+        interner = module._SpecInterner()
+        fn = _make_fn({"f": "x"})
+        wfn = _make_fn({"w": "1"})
+        first = create_filters_and_weights_spec(
+            **insts,
+            filters_fn=fn,
+            weights_fn=wfn,
+            interner=interner,
+        )
+        second = create_filters_and_weights_spec(
+            **{**insts, "dataset_inst": SimpleNamespace(name="other")},
+            filters_fn=fn,
+            weights_fn=wfn,
+            interner=interner,
+        )
+        assert first[0].filters[0] is second[0].filters[0]
+        assert first[0].weights[0] is second[0].weights[0]
+
+    def test_variations_do_not_mutate_nominal_dictionaries(
+        self, insts, set_variations
+    ):
+        from collections import OrderedDict
+
+        from xyh.core.variations import append, replace
+
+        class Var:
+            name = "v"
+
+            def __init__(self, **kwargs):
+                pass
+
+            def skip(self):
+                return False
+
+            def apply(self, filters, weights):
+                return (
+                    replace(filters, "f", "f_v", "y"),
+                    append(weights, "extra", "2"),
+                )
+
+        set_variations(Var)
+        nominal_filters = OrderedDict(f="x")
+        nominal_weights = OrderedDict(w="1")
+        fn = SimpleNamespace(nominal=lambda: nominal_filters)
+        wfn = SimpleNamespace(nominal=lambda: nominal_weights)
+        create_filters_and_weights_spec(
+            **insts,
+            filters_fn=lambda **kw: fn,
+            weights_fn=lambda **kw: wfn,
+        )
+        assert nominal_filters == OrderedDict(f="x")
+        assert nominal_weights == OrderedDict(w="1")

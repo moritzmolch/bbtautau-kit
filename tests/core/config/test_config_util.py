@@ -6,7 +6,11 @@ import pytest
 from omegaconf import ListConfig
 from order import Category, Channel, Process
 
-from xyh.core.config.util import gen_category_insts, skip_process_in_category
+from xyh.core.config.util import (
+    gen_category_insts,
+    match_category_patterns,
+    skip_process_in_category,
+)
 
 
 @pytest.fixture
@@ -139,3 +143,22 @@ def test_gen_category_insts_yields_the_category_objects_of_the_channel():
     channel_inst = _channel("cat")
     (category_inst,) = gen_category_insts(channel_inst, ["cat"])
     assert category_inst is channel_inst.get_category("cat")
+
+
+def test_match_category_patterns_maps_each_pattern_to_its_categories():
+    channel = Channel(name="ch", id=1)
+    for name in ("a1", "a2", "b1"):
+        channel.add_category(
+            Category(name=name, id=len(channel.categories) + 1)
+        )
+    matches = match_category_patterns(channel, ["a.", "b1", "none"])
+    assert {p: [c.name for c in v] for p, v in matches.items()} == {
+        "a.": ["a1", "a2"],
+        "b1": ["b1"],
+        "none": [],
+    }
+
+
+def test_match_category_patterns_invalid_pattern_raises_value_error():
+    with pytest.raises(ValueError, match="not a valid regular"):
+        match_category_patterns(Channel(name="ch", id=1), ["("])

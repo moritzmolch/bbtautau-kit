@@ -1,6 +1,8 @@
 import itertools
 import logging
+from collections import OrderedDict
 from fnmatch import fnmatch
+from functools import cache
 from typing import Any
 
 from xyh.core.config import load_fn, load_inventory
@@ -17,27 +19,100 @@ from xyh.variations import default_variations  # TODO load dynamically
 logger = logging.getLogger(__name__)
 
 
-def _create_filter(name: str, expression: str) -> Filter:
+@cache
+def _is_deferred(name: str) -> bool:
     """
-    Create a filter spec, marking it as deferred if its name matches one of the
-    patterns in `DEFERRED_FILTERS`.
+    Check whether a filter name matches one of the patterns in
+    `DEFERRED_FILTERS`.
+
+    The decision only depends on the name and is memoized, since the same few
+    filter names occur in every context.
 
     Parameters
     ----------
     name : str
         The name of the filter.
 
-    expression : str
-        The expression of the filter.
-
     Returns
     -------
-    Filter
-        The filter spec.
+    bool
+        `True` if the filter is deferred, `False` otherwise.
     """
 
-    deferred = any(fnmatch(name, p) for p in DEFERRED_FILTERS)
-    return Filter(name=name, expression=expression, deferred=deferred)
+    return any(fnmatch(name, p) for p in DEFERRED_FILTERS)
+
+
+class _SpecInterner:
+    """
+    Intern filter and weight specs, so that identical specs are the same
+    object.
+
+    Contexts share most of their filters and weights. Interning makes them the
+    same objects, such that the content digest of a spec (see `Spec.digest`)
+    is computed only once. An interner is local to one call of
+    `create_filters_and_weights_specs`.
+    """
+
+    def __init__(self):
+        self._filters: dict[tuple[str, str], Filter] = {}
+        self._weights: dict[tuple[str, str], Weight] = {}
+
+    def filters(self, expressions: OrderedDict[str, str]) -> list[Filter]:
+        """
+        Create the interned filter specs of a dictionary of expressions.
+
+        A filter is marked as deferred if its name matches one of the patterns
+        in `DEFERRED_FILTERS`.
+
+        Parameters
+        ----------
+        expressions : OrderedDict[str, str]
+            Mapping of filter names to filter expressions.
+
+        Returns
+        -------
+        list[Filter]
+            The filter specs in the order of `expressions`.
+        """
+
+        specs = []
+        for name, expression in expressions.items():
+            key = (name, expression)
+            spec = self._filters.get(key)
+            if spec is None:
+                spec = Filter(
+                    name=name,
+                    expression=expression,
+                    deferred=_is_deferred(name),
+                )
+                self._filters[key] = spec
+            specs.append(spec)
+        return specs
+
+    def weights(self, expressions: OrderedDict[str, str]) -> list[Weight]:
+        """
+        Create the interned weight specs of a dictionary of expressions.
+
+        Parameters
+        ----------
+        expressions : OrderedDict[str, str]
+            Mapping of weight names to weight expressions.
+
+        Returns
+        -------
+        list[Weight]
+            The weight specs in the order of `expressions`.
+        """
+
+        specs = []
+        for name, expression in expressions.items():
+            key = (name, expression)
+            spec = self._weights.get(key)
+            if spec is None:
+                spec = Weight(name=name, expression=expression)
+                self._weights[key] = spec
+            specs.append(spec)
+        return specs
 
 
 def create_filters_and_weights_spec(
@@ -48,7 +123,12 @@ def create_filters_and_weights_spec(
     process_inst,
     filters_fn,
     weights_fn,
+    interner: _SpecInterner | None = None,
 ):
+    # Intern the specs locally if no interner is shared between contexts
+    if interner is None:
+        interner = _SpecInterner()
+
     # List of all specs for this context
     filters_and_weights_specs = []
 
@@ -98,8 +178,8 @@ def create_filters_and_weights_spec(
         FiltersAndWeights(
             **shared_kwargs,
             variation="nominal",
-            filters=[_create_filter(k, v) for k, v in filters.items()],
-            weights=[Weight(name=k, expression=v) for k, v in weights.items()],
+            filters=interner.filters(filters),
+            weights=interner.weights(weights),
         )
     )
 
@@ -128,13 +208,8 @@ def create_filters_and_weights_spec(
             FiltersAndWeights(
                 **shared_kwargs,
                 variation=variation.name,
-                filters=[
-                    _create_filter(k, v) for k, v in varied_filters.items()
-                ],
-                weights=[
-                    Weight(name=k, expression=v)
-                    for k, v in varied_weights.items()
-                ],
+                filters=interner.filters(varied_filters),
+                weights=interner.weights(varied_weights),
             )
         )
 
@@ -153,6 +228,9 @@ def create_filters_and_weights_specs(
     # Load the filter and weight functions dynamically
     filters_fn = load_fn(filters_fn_path)
     weights_fn = load_fn(weights_fn_path)
+
+    # Interner shared by all contexts of this call
+    interner = _SpecInterner()
 
     # Container of  filters and weights specs for each context
     filters_and_weights_specs = []
@@ -206,6 +284,7 @@ def create_filters_and_weights_specs(
                         process_inst,
                         filters_fn,
                         weights_fn,
+                        interner,
                     )
                 )
             filters_and_weights_specs.extend(filters_and_weights_specs_category)

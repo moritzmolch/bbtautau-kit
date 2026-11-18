@@ -9,7 +9,7 @@ from xyh.core.binning import (
     lookup_binning,
 )
 from xyh.core.config import load_inventory
-from xyh.core.config.util import gen_category_insts
+from xyh.core.config.util import match_category_patterns, unique_categories
 from xyh.core.specs.specs import Binning
 
 # Get the logger for this module
@@ -164,15 +164,14 @@ def create_binning_specs(
         variable_insts = inventory.variables
 
         # Remember which patterns match a category in any channel
+        pattern_matches = match_category_patterns(channel_inst, categories)
         matched_category_patterns.update(
-            pattern
-            for pattern in categories
-            if next(gen_category_insts(channel_inst, [pattern]), None)
-            is not None
+            pattern for pattern, found in pattern_matches.items() if found
         )
 
-        # Iterate through categories of this channel
-        for category_inst in gen_category_insts(channel_inst, categories):
+        # Iterate through categories of this channel (every category once,
+        # ordered by the first matching pattern)
+        for category_inst in unique_categories(pattern_matches):
             logger.debug(
                 "\n".join(
                     [

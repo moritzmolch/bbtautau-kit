@@ -42,7 +42,7 @@ def create_inventory(
 
     # Remove signal processes that are not present in the current campaign
     process_insts = processes.copy()
-    allowed_signals = list(
+    allowed_signals = set(
         get_profile().iterate_signal_parameters(campaign=campaign_inst.name)
     )
     for process_inst in process_insts.values():
