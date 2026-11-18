@@ -270,6 +270,25 @@ class TestHistogram:
         df.Define.assert_not_called()
         assert df.Histo1D.call_args.args[1] == "pt"
 
+    def test_histogram_identifier_expression_of_existing_column_is_used(
+        self, artifacts, make_dataset, make_histogram
+    ):
+        spec = make_histogram(expression="other")
+        node, df = self._node(artifacts, make_dataset, spec)
+        df.HasColumn.return_value = True
+        operations.histogram(node, artifacts)
+        df.Define.assert_not_called()
+        assert df.Histo1D.call_args.args[1] == "other"
+
+    def test_histogram_identifier_expression_of_missing_column_is_defined(
+        self, artifacts, make_dataset, make_histogram
+    ):
+        spec = make_histogram(expression="other")
+        node, df = self._node(artifacts, make_dataset, spec)
+        df.HasColumn.return_value = False
+        operations.histogram(node, artifacts)
+        df.Define.assert_called_once_with("__private__pt", "other")
+
     def test_histogram_integer_bin_edges_are_converted_to_float(
         self, artifacts, make_dataset, make_histogram
     ):
@@ -390,7 +409,16 @@ class TestWriteHistograms:
         node, *_ = setup
         operations.write_histograms(node, artifacts)
         root_file = root.TFile.Open.return_value
-        root_file.GetDirectory.assert_called_with("c/ch/cat/p/ds")
+        assert root_file.mkdir.call_args.args[0] == "c/ch/cat/p/ds"
+
+    def test_write_histograms_looks_up_each_directory_once(
+        self, root, artifacts, setup
+    ):
+        node, *_ = setup
+        operations.write_histograms(node, artifacts)
+        root_file = root.TFile.Open.return_value
+        assert root_file.mkdir.call_count == 1
+        assert root_file.mkdir.call_args.args[0] == "c/ch/cat/p/ds"
 
     def test_write_histograms_sets_name_and_title_from_variable_variation(
         self, root, artifacts, setup
@@ -414,7 +442,7 @@ class TestWriteHistograms:
     ):
         node, _, _, lazies = setup
         operations.write_histograms(node, artifacts)
-        directory = root.TFile.Open.return_value.GetDirectory.return_value
+        directory = root.TFile.Open.return_value.mkdir.return_value
         wrote_via_dir = directory.WriteObject.called
         assert directory.cd.called or wrote_via_dir
 
@@ -771,3 +799,19 @@ class TestWriteBinning:
         )
         with pytest.raises(KeyError):
             operations.write_binning(node, artifacts)
+
+
+class TestRealRootHistogram:
+    def test_write_histograms_real_root_keeps_directory_layout(self, tmp_path):
+        ROOT = pytest.importorskip("ROOT")
+        hist = ROOT.TH1D("h", "h", 2, 0.0, 2.0)
+        root_file = ROOT.TFile.Open(str(tmp_path / "t.root"), "RECREATE")
+        first = root_file.mkdir("a/b/c", "", True)
+        second = root_file.mkdir("a/b/c", "", True)
+        first.cd()
+        hist.Write()
+        root_file.Close()
+        assert first == second
+        check = ROOT.TFile.Open(str(tmp_path / "t.root"))
+        assert check.Get("a/b/c/h") is not None
+        check.Close()

@@ -264,7 +264,7 @@ class TestExecuteGraph:
         assert result["n_nodes"] == 0
         assert calls == []
 
-    def test_execute_graph_default_threads_does_not_enable_implicit_mt(
+    def test_execute_graph_does_not_toggle_implicit_mt(
         self, calls, make_node, monkeypatch
     ):
         root_mock = MagicMock()
@@ -272,15 +272,47 @@ class TestExecuteGraph:
         graph = builder.build_graph_from_leaf_nodes([make_node("root")])
         executor._execute_graph(graph)
         root_mock.EnableImplicitMT.assert_not_called()
+        root_mock.DisableImplicitMT.assert_not_called()
 
-    def test_execute_graph_multiple_threads_enables_implicit_mt_once(
-        self, calls, make_node, monkeypatch
+
+class TestInitWorkerMt:
+    def test_init_worker_mt_single_thread_does_nothing(self, monkeypatch):
+        root_mock = MagicMock()
+        monkeypatch.setattr(executor, "ROOT", root_mock)
+        executor._init_worker_mt(1)
+        root_mock.EnableImplicitMT.assert_not_called()
+
+    def test_init_worker_mt_multiple_threads_enables_implicit_mt(
+        self, monkeypatch
     ):
         root_mock = MagicMock()
         monkeypatch.setattr(executor, "ROOT", root_mock)
-        graph = builder.build_graph_from_leaf_nodes([make_node("root")])
-        executor._execute_graph(graph, num_threads=4)
+        executor._init_worker_mt(4)
         root_mock.EnableImplicitMT.assert_called_once_with(4)
+
+
+class TestGraphCost:
+    def test_graph_cost_is_files_times_leaves(
+        self, make_node, make_dataset, make_histogram
+    ):
+        root = Node(
+            operation="input_files",
+            data=make_dataset(files={"main": ["a", "b", "c"]}),
+        )
+        leaves = [
+            Node(
+                operation="histogram",
+                data=make_histogram(variable=v),
+                parents=(root,),
+            )
+            for v in ("x", "y")
+        ]
+        graph = builder.build_graph_from_leaf_nodes(leaves)
+        assert executor._graph_cost(graph) == 6
+
+    def test_graph_cost_without_leaves_counts_one_leaf(self, make_node):
+        graph = builder.build_graph_from_leaf_nodes([make_node("root")])
+        assert executor._graph_cost(graph) == 1
 
 
 class TestExecute:
@@ -405,7 +437,9 @@ class TestExecuteParallel:
         assert pool.submit.call_count == 2
         for call in pool.submit.call_args_list:
             assert call.args[0] is executor._execute_graph
-            assert call.kwargs == {"num_threads": 5}
+            assert call.kwargs == {}
+        assert pool.pool_kwargs["initializer"] is executor._init_worker_mt
+        assert pool.pool_kwargs["initargs"] == (5,)
         submitted = [c.args[1] for c in pool.submit.call_args_list]
         leaf_sets = [
             {h for h in g.nodes if g.out_degree(h) == 0} for g in submitted
@@ -470,3 +504,46 @@ class TestSubgraphLabel:
         assert executor._subgraph_label(graph) == (
             "subgraph without input files"
         )
+
+
+class TestExecuteScheduling:
+    @pytest.fixture
+    def graphs(self, make_dataset):
+        def graph(name, n_files):
+            node = Node(
+                operation="input_files",
+                data=make_dataset(
+                    dataset=name, files={"main": ["f"] * n_files}
+                ),
+            )
+            return builder.build_graph_from_leaf_nodes([node])
+
+        return [graph("small", 1), graph("big", 5), graph("mid", 3)]
+
+    def test_execute_sequential_runs_largest_graph_first(
+        self, graphs, monkeypatch
+    ):
+        order = []
+
+        def fake_get_operation_fn(node):
+            def op(n, input_artifacts):
+                order.append(n.data.dataset)
+                return Artifacts()
+
+            return op
+
+        monkeypatch.setattr(executor, "get_operation_fn", fake_get_operation_fn)
+        executor.execute(graphs)
+        assert order == ["big", "mid", "small"]
+
+    def test_execute_sequential_enables_and_disables_mt_once(
+        self, graphs, monkeypatch
+    ):
+        root_mock = MagicMock()
+        monkeypatch.setattr(executor, "ROOT", root_mock)
+        monkeypatch.setattr(
+            executor, "get_operation_fn", lambda n: lambda n, a: Artifacts()
+        )
+        executor.execute(graphs, num_threads=3)
+        root_mock.EnableImplicitMT.assert_called_once_with(3)
+        root_mock.DisableImplicitMT.assert_called_once_with()

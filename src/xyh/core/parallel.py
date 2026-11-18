@@ -52,8 +52,24 @@ def _init_worker_logging(config: dict[str, Any]) -> None:
         root.addHandler(handler)
 
 
+def _init_worker(
+    logging_config: dict[str, Any],
+    initializer: Callable[..., None] | None,
+    initargs: tuple,
+) -> None:
+    """Set up logging in a worker and run the optional user initializer."""
+    _init_worker_logging(logging_config)
+    if initializer is not None:
+        initializer(*initargs)
+
+
 @contextmanager
-def _process_pool(max_workers: int, mp_context=None):
+def _process_pool(
+    max_workers: int,
+    mp_context=None,
+    initializer: Callable[..., None] | None = None,
+    initargs: tuple = (),
+):
     """Context manager around a pool of worker processes.
 
     ROOT keeps its worker processes alive during interpreter shutdown (e.g. via
@@ -63,7 +79,8 @@ def _process_pool(max_workers: int, mp_context=None):
     when the pool is left, while keeping the idiomatic `with` usage.
 
     The parent's logging configuration is replayed in each worker so that log
-    records emitted during parallel processing remain visible.
+    records emitted during parallel processing remain visible. An optional
+    `initializer` is called with `initargs` in each worker afterwards.
     """
     if mp_context is None:
         mp_context = multiprocessing.get_context("spawn")
@@ -72,8 +89,8 @@ def _process_pool(max_workers: int, mp_context=None):
         mp_context=mp_context,
         # Replay the parent's logging configuration in each spawned worker so
         # that log records emitted during parallel processing remain visible.
-        initializer=_init_worker_logging,
-        initargs=(_capture_logging_config(),),
+        initializer=_init_worker,
+        initargs=(_capture_logging_config(), initializer, initargs),
     )
     try:
         yield pool

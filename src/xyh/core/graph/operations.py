@@ -158,17 +158,18 @@ def input_files(
     """
 
     # Log current node's context and start time profiling
-    logger.debug(
-        "\n".join(
-            [
-                "Initialize data frame from input files for",
-                f"    node:     {node.hash}",
-                f"    campaign: {node.data.campaign}",
-                f"    channel:  {node.data.channel}",
-                f"    dataset:  {node.data.dataset}",
-            ]
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "\n".join(
+                [
+                    "Initialize data frame from input files for",
+                    f"    node:     {node.hash}",
+                    f"    campaign: {node.data.campaign}",
+                    f"    channel:  {node.data.channel}",
+                    f"    dataset:  {node.data.dataset}",
+                ]
+            )
         )
-    )
     start = time()
 
     # Create the chains of the input files
@@ -200,13 +201,14 @@ def input_files(
     # RDataFrame
     stop = time()
     delta = round(stop - start, 2)
-    logger.debug(
-        "\n".join(
-            [
-                f"Initialized data frame in {delta} s",
-            ]
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "\n".join(
+                [
+                    f"Initialized data frame in {delta} s",
+                ]
+            )
         )
-    )
 
     return Artifacts(
         data_frame=data_frame,
@@ -240,17 +242,18 @@ def filter(
     """
 
     # Log context of the node
-    logger.debug(
-        "\n".join(
-            [
-                "Declare filter on data frame",
-                f"    node:       {node.hash}",
-                f"    parents:    {[p.hash for p in node.parents]}",
-                f"    name:       {node.data.name}",
-                f"    expression: {node.data.expression}",
-            ]
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "\n".join(
+                [
+                    "Declare filter on data frame",
+                    f"    node:       {node.hash}",
+                    f"    parents:    {[p.hash for p in node.parents]}",
+                    f"    name:       {node.data.name}",
+                    f"    expression: {node.data.expression}",
+                ]
+            )
         )
-    )
 
     # Assert that the node has exactly one parent and get that parent node
     parent = _get_single_parent(node)
@@ -338,16 +341,17 @@ def define(
     """
 
     # Log context of the node
-    logger.debug(
-        "\n".join(
-            [
-                "Define columns on data frame",
-                f"    node:       {node.hash}",
-                f"    parents:    {[p.hash for p in node.parents]}",
-                f"    columns:    {[n for n, _ in node.data.columns]}",
-            ]
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "\n".join(
+                [
+                    "Define columns on data frame",
+                    f"    node:       {node.hash}",
+                    f"    parents:    {[p.hash for p in node.parents]}",
+                    f"    columns:    {[n for n, _ in node.data.columns]}",
+                ]
+            )
         )
-    )
 
     # Assert that the node has exactly one parent and get that parent node
     parent = _get_single_parent(node)
@@ -359,6 +363,35 @@ def define(
         data_frame = data_frame.Define(name, expression)
 
     return Artifacts(data_frame=data_frame)
+
+
+def _histogram_column(node: Node, data_frame) -> str | None:
+    """
+    Get the existing column that can be filled into a histogram directly.
+
+    Parameters
+    ----------
+    node : Node
+        The `"histogram"` operation node that is being processed.
+
+    data_frame
+        The `RDataFrame` the histogram is declared on.
+
+    Returns
+    -------
+    str | None
+        The name of the column if the binning expression is not set, equals
+        the variable, or is the name of an existing column. `None` if the
+        expression needs to be defined as a column.
+    """
+
+    binning = node.data.binning
+    expression = binning.expression
+    if expression is None or expression == binning.variable:
+        return binning.variable
+    if expression.isidentifier() and data_frame.HasColumn(expression):
+        return expression
+    return None
 
 
 def histogram(
@@ -385,21 +418,22 @@ def histogram(
         The artifacts containing the `RDataFrame` and the lazy histogram.
     """
     # Log context of this node
-    logger.debug(
-        "\n".join(
-            [
-                "Declare histogram",
-                f"    campaign:   {node.data.binning.campaign}",
-                f"    channel:    {node.data.binning.channel}",
-                f"    category:   {node.data.binning.category}",
-                f"    dataset:    {node.data.dataset}",
-                f"    process:    {node.data.process}",
-                f"    variation:  {node.data.variation}",
-                f"    variable:   {node.data.binning.variable}",
-                f"    expression: {node.data.binning.expression}",
-            ]
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "\n".join(
+                [
+                    "Declare histogram",
+                    f"    campaign:   {node.data.binning.campaign}",
+                    f"    channel:    {node.data.binning.channel}",
+                    f"    category:   {node.data.binning.category}",
+                    f"    dataset:    {node.data.dataset}",
+                    f"    process:    {node.data.process}",
+                    f"    variation:  {node.data.variation}",
+                    f"    variable:   {node.data.binning.variable}",
+                    f"    expression: {node.data.binning.expression}",
+                ]
+            )
         )
-    )
 
     # Assert that the node has exactly one parent and get that parent node
     parent = _get_single_parent(node)
@@ -411,17 +445,17 @@ def histogram(
     if node.data.weight_column is None:
         raise ValueError(f"Histogram node {node.hash} has no weight column.")
 
-    # Define custom expression as column if provided
-    column = node.data.binning.variable
-    if (
-        node.data.binning.expression is not None
-        and node.data.binning.expression != node.data.binning.variable
-    ):
+    # Use the variable or a plain existing column directly. Only genuine
+    # expressions need a private column.
+    column = _histogram_column(node, data_frame)
+    if column is None:
         column = f"__private__{node.data.binning.variable}"
         data_frame = data_frame.Define(column, node.data.binning.expression)
         logger.debug(
-            f"Defined custom expression for variable '{node.data.binning.variable}' "
-            + f"as column with expression '{node.data.binning.expression}'"
+            "Defined custom expression for variable '%s' as column with "
+            "expression '%s'",
+            node.data.binning.variable,
+            node.data.binning.expression,
         )
 
     # Declare the lazy histogram operation
@@ -467,20 +501,21 @@ def snapshot(
     """
 
     # Log context of this node
-    logger.debug(
-        "\n".join(
-            [
-                "Declare snapshot",
-                f"    campaign:   {node.data.campaign}",
-                f"    channel:    {node.data.channel}",
-                f"    category:   {node.data.category}",
-                f"    dataset:    {node.data.dataset}",
-                f"    process:    {node.data.process}",
-                f"    variation:  {node.data.variation}",
-                f"    columns:    {','.join(node.data.columns or ['<all>'])}",
-            ]
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "\n".join(
+                [
+                    "Declare snapshot",
+                    f"    campaign:   {node.data.campaign}",
+                    f"    channel:    {node.data.channel}",
+                    f"    category:   {node.data.category}",
+                    f"    dataset:    {node.data.dataset}",
+                    f"    process:    {node.data.process}",
+                    f"    variation:  {node.data.variation}",
+                    f"    columns:    {','.join(node.data.columns or ['<all>'])}",
+                ]
+            )
         )
-    )
 
     # Assert that the node has exactly one parent and get that parent node
     parent = _get_single_parent(node)
@@ -574,14 +609,15 @@ def write_histograms(
         os.makedirs(output_dir, exist_ok=True)
 
     # Log context of this node
-    logger.debug(
-        "\n".join(
-            [
-                "Write histograms to output file",
-                f"    output_file: {output_file}",
-            ]
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "\n".join(
+                [
+                    "Write histograms to output file",
+                    f"    output_file: {output_file}",
+                ]
+            )
         )
-    )
 
     # Get data frame and lazy histogram artifacts from all parents
     hists_data = []
@@ -598,6 +634,7 @@ def write_histograms(
         output_file,
         "RECREATE",
     )
+    directories = {}
     for hist_spec, lazy_hist in zip(hists_data, lazy_hists, strict=True):
         # Get the histogram
         hist = lazy_hist.GetValue()
@@ -612,9 +649,11 @@ def write_histograms(
                 hist_spec.dataset,
             ]
         )
-        directory = root_file.GetDirectory(dir_name)
-        if not directory:
-            directory = root_file.mkdir(dir_name)
+        # Look up each directory only once
+        directory = directories.get(dir_name)
+        if directory is None:
+            directory = root_file.mkdir(dir_name, "", True)
+            directories[dir_name] = directory
         directory.cd()
 
         # Set the histogram name and title
@@ -651,13 +690,14 @@ def write_snapshots(
     """
 
     # Log context of this node
-    logger.debug(
-        "\n".join(
-            [
-                "Write snapshots to output file",
-            ]
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "\n".join(
+                [
+                    "Write snapshots to output file",
+                ]
+            )
         )
-    )
 
     # Get lazy snapshot artifacts from all parents
     lazy_snapshots = []
@@ -695,19 +735,20 @@ def binning(
     """
 
     # Log context of this node
-    logger.debug(
-        "\n".join(
-            [
-                "Declare binning values",
-                f"    campaign:   {node.data.binning.campaign}",
-                f"    channel:    {node.data.binning.channel}",
-                f"    category:   {node.data.binning.category}",
-                f"    dataset:    {node.data.dataset}",
-                f"    variable:   {node.data.binning.variable}",
-                f"    expression: {node.data.binning.expression}",
-            ]
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "\n".join(
+                [
+                    "Declare binning values",
+                    f"    campaign:   {node.data.binning.campaign}",
+                    f"    channel:    {node.data.binning.channel}",
+                    f"    category:   {node.data.binning.category}",
+                    f"    dataset:    {node.data.dataset}",
+                    f"    variable:   {node.data.binning.variable}",
+                    f"    expression: {node.data.binning.expression}",
+                ]
+            )
         )
-    )
 
     # Assert that the node has exactly one parent and get that parent node
     parent = _get_single_parent(node)

@@ -144,7 +144,50 @@ def _leaf_node_infos(graph: DiGraph) -> list[dict[str, str]]:
     return infos
 
 
-def _execute_graph(graph: DiGraph, num_threads: int = 1) -> dict:
+def _init_worker_mt(num_threads: int) -> None:
+    """
+    Enable ROOT implicit multi-threading once in a worker process.
+
+    Parameters
+    ----------
+    num_threads : int
+        The number of threads. Nothing is done for `num_threads <= 1`.
+    """
+
+    if num_threads > 1:
+        ROOT.EnableImplicitMT(num_threads)
+
+
+def _graph_cost(graph: DiGraph) -> int:
+    """
+    Estimate the relative cost of executing a graph.
+
+    The cost is the number of files of the main trees of the input files times
+    the number of histogram, snapshot, and binning leaf nodes (at least one).
+
+    Parameters
+    ----------
+    graph : DiGraph
+        The directed graph to estimate the cost for.
+
+    Returns
+    -------
+    int
+        The cost estimate.
+    """
+
+    n_files = 0
+    n_leaves = 0
+    for _, attrs in graph.nodes(data=True):
+        node = attrs["node"]
+        if node.operation == "input_files":
+            n_files += len(node.data.files["main"])
+        elif node.operation in _LEAF_OPERATIONS:
+            n_leaves += 1
+    return n_files * max(1, n_leaves)
+
+
+def _execute_graph(graph: DiGraph) -> dict:
     """
     Execute a single directed graph and store artifacts for each node.
 
@@ -157,10 +200,6 @@ def _execute_graph(graph: DiGraph, num_threads: int = 1) -> dict:
     graph : DiGraph
         The directed graph to execute.
 
-    num_threads : int, optional
-        The number of threads to use for parallel `ROOT` processing. (default:
-        1)
-
     Returns
     -------
     dict
@@ -169,40 +208,28 @@ def _execute_graph(graph: DiGraph, num_threads: int = 1) -> dict:
         `"events_processed"`.
     """
 
-    # Enable multi-threading in ROOT if num_threads > 1
-    if num_threads > 1:
-        ROOT.EnableImplicitMT(num_threads)
-
     times = {"declare": 0.0, "run": 0.0, "write": 0.0}
     start = time.perf_counter()
 
-    try:
-        # Artifacts of all output nodes of this graph
-        artifacts_store = ArtifactsStore()
+    # Artifacts of all output nodes of this graph
+    artifacts_store = ArtifactsStore()
 
-        for node_hash in topological_sort(graph):
-            # Get the node object
-            node = graph.nodes[node_hash]["node"]
+    for node_hash in topological_sort(graph):
+        # Get the node object
+        node = graph.nodes[node_hash]["node"]
 
-            # Get artifacts from parent nodes
-            input_artifacts = artifacts_store.get(
-                *graph.predecessors(node_hash)
-            )
+        # Get artifacts from parent nodes
+        input_artifacts = artifacts_store.get(*graph.predecessors(node_hash))
 
-            # Get the operation function and execute it
-            operation = get_operation_fn(node)
-            op_start = time.perf_counter()
-            output_artifacts = operation(node, input_artifacts)
-            key = "run" if node.operation in _WRITE_OPERATIONS else "declare"
-            times[key] += time.perf_counter() - op_start
+        # Get the operation function and execute it
+        operation = get_operation_fn(node)
+        op_start = time.perf_counter()
+        output_artifacts = operation(node, input_artifacts)
+        key = "run" if node.operation in _WRITE_OPERATIONS else "declare"
+        times[key] += time.perf_counter() - op_start
 
-            # Put the output artifacts into the store
-            artifacts_store.put(node_hash, output_artifacts)
-
-    finally:
-        # Disable multi-threading in ROOT after execution
-        if num_threads > 1:
-            ROOT.DisableImplicitMT()
+        # Put the output artifacts into the store
+        artifacts_store.put(node_hash, output_artifacts)
 
     # Assemble the profiling information, which is cheap to transfer
     times["total"] = time.perf_counter() - start
@@ -258,31 +285,39 @@ def execute(
     ]
     n_graphs = len(pruned_graphs)
 
+    # Submit the most expensive graphs first to avoid long tails (stable)
+    pruned_graphs.sort(key=_graph_cost, reverse=True)
+
     # Profiling dictionaries of all executed graphs
     profiles: list[dict] = []
 
     if num_workers == 1:
-        # For a single worker, execute graphs sequentially
-        for i, graph in enumerate(pruned_graphs):
-            profiles.append(_execute_graph(graph, num_threads=num_threads))
-            label = _subgraph_label(graph)
-            logger.info(
-                f"Completed execution of subgraph {i + 1}/{n_graphs}: {label}"
-            )
+        # For a single worker, execute graphs sequentially with multi-threading
+        # enabled once for all graphs
+        _init_worker_mt(num_threads)
+        try:
+            for i, graph in enumerate(pruned_graphs):
+                profiles.append(_execute_graph(graph))
+                label = _subgraph_label(graph)
+                logger.info(
+                    f"Completed execution of subgraph {i + 1}/{n_graphs}: "
+                    f"{label}"
+                )
+        finally:
+            if num_threads > 1:
+                ROOT.DisableImplicitMT()
 
     else:
         # For multiple workers, set up a multiprocessing pool
         with _process_pool(
             max_workers=num_workers,
             mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_worker_mt,
+            initargs=(num_threads,),
         ) as pool:
             # Submit all graphs to the pool for execution
             futures = {
-                pool.submit(
-                    _execute_graph,
-                    graph,
-                    num_threads=num_threads,
-                ): graph
+                pool.submit(_execute_graph, graph): graph
                 for graph in pruned_graphs
             }
 
