@@ -1,11 +1,13 @@
 import logging
 import multiprocessing
+import resource
+import time
 from concurrent.futures import as_completed
 
 import ROOT
 from networkx import DiGraph, topological_sort
 
-from xyh.core.graph.artifacts import Artifacts, ArtifactsStore
+from xyh.core.graph.artifacts import ArtifactsStore
 from xyh.core.graph.operations import get_operation_fn
 from xyh.core.parallel import (
     _process_pool,
@@ -86,12 +88,69 @@ def _prune_graph(graph: DiGraph) -> DiGraph:
         ):
             required.add(node_hash)
 
+    # Avoid copying the graph if all nodes are required
+    if len(required) == graph.number_of_nodes():
+        return graph
+
     return graph.subgraph(required).copy()
 
 
-def _execute_graph(graph: DiGraph, num_threads: int = 1) -> list[Artifacts]:
+_WRITE_OPERATIONS = {"write_histograms", "write_snapshots", "write_binning"}
+
+_LEAF_OPERATIONS = {"histogram", "snapshot", "binning"}
+
+_MAX_LEAF_NODES_REPORTED = 3
+
+
+def _leaf_node_infos(graph: DiGraph) -> list[dict[str, str]]:
+    """
+    Describe the first few histogram, snapshot, and binning nodes of a graph.
+
+    Parameters
+    ----------
+    graph : DiGraph
+        The directed graph to describe.
+
+    Returns
+    -------
+    list[dict[str, str]]
+        Dictionaries with campaign, channel, category, dataset, process, and
+        variation of at most `_MAX_LEAF_NODES_REPORTED` nodes.
+    """
+
+    infos = []
+    for _, attrs in graph.nodes(data=True):
+        node = attrs["node"]
+        if node.operation not in _LEAF_OPERATIONS:
+            continue
+
+        # Histogram and binning specs carry the campaign, channel, and
+        # category in their binning spec
+        data = node.data
+        source = getattr(data, "binning", data)
+        infos.append(
+            {
+                "campaign": source.campaign,
+                "channel": source.channel,
+                "category": source.category,
+                "dataset": data.dataset,
+                "process": data.process,
+                "variation": data.variation,
+            }
+        )
+        if len(infos) >= _MAX_LEAF_NODES_REPORTED:
+            break
+
+    return infos
+
+
+def _execute_graph(graph: DiGraph, num_threads: int = 1) -> dict:
     """
     Execute a single directed graph and store artifacts for each node.
+
+    The time of all `write_*` operations is reported as `"run"`, because they
+    trigger the event loop. The time of all other operations is reported as
+    `"declare"`.
 
     Parameters
     ----------
@@ -101,11 +160,21 @@ def _execute_graph(graph: DiGraph, num_threads: int = 1) -> list[Artifacts]:
     num_threads : int, optional
         The number of threads to use for parallel `ROOT` processing. (default:
         1)
+
+    Returns
+    -------
+    dict
+        A small, picklable profiling dictionary with the keys `"times_s"`,
+        `"memory"`, `"leaf_nodes"`, `"n_leaf_nodes"`, `"n_nodes"`, and
+        `"events_processed"`.
     """
 
     # Enable multi-threading in ROOT if num_threads > 1
     if num_threads > 1:
         ROOT.EnableImplicitMT(num_threads)
+
+    times = {"declare": 0.0, "run": 0.0, "write": 0.0}
+    start = time.perf_counter()
 
     try:
         # Artifacts of all output nodes of this graph
@@ -122,27 +191,45 @@ def _execute_graph(graph: DiGraph, num_threads: int = 1) -> list[Artifacts]:
 
             # Get the operation function and execute it
             operation = get_operation_fn(node)
+            op_start = time.perf_counter()
             output_artifacts = operation(node, input_artifacts)
+            key = "run" if node.operation in _WRITE_OPERATIONS else "declare"
+            times[key] += time.perf_counter() - op_start
 
             # Put the output artifacts into the store
             artifacts_store.put(node_hash, output_artifacts)
-
-        # Get artifacts and output files of leaves
-        leaf_hashes = [n for n in graph.nodes if graph.out_degree(n) == 0]
 
     finally:
         # Disable multi-threading in ROOT after execution
         if num_threads > 1:
             ROOT.DisableImplicitMT()
 
-    return list(artifacts_store.get(*leaf_hashes).values())
+    # Assemble the profiling information, which is cheap to transfer
+    times["total"] = time.perf_counter() - start
+    leaf_nodes = _leaf_node_infos(graph)
+    n_leaf_nodes = sum(
+        1
+        for _, d in graph.nodes(data=True)
+        if d["node"].operation in _LEAF_OPERATIONS
+    )
+    return {
+        "times_s": {k: round(v, 3) for k, v in times.items()},
+        "memory": {
+            "rss_mb_end": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            / 1024.0
+        },
+        "leaf_nodes": leaf_nodes,
+        "n_leaf_nodes": n_leaf_nodes,
+        "n_nodes": graph.number_of_nodes(),
+        "events_processed": 0,
+    }
 
 
 def execute(
     graphs: list[DiGraph],
     num_workers: int = 1,
     num_threads: int = 1,
-) -> list[Artifacts]:
+) -> list[dict]:
     """
     Execute the given list of disjoint processing graphs.
 
@@ -156,6 +243,11 @@ def execute(
 
     num_threads : int, optional
         The number of threads to use for each worker. (default: 1)
+
+    Returns
+    -------
+    list[dict]
+        The profiling dictionaries of all executed subgraphs.
     """
 
     # Prune graphs to remove output nodes, for which the outputs already exist
@@ -166,13 +258,13 @@ def execute(
     ]
     n_graphs = len(pruned_graphs)
 
-    # Processing artifacts of all output nodes of all graphs
-    artifacts = []
+    # Profiling dictionaries of all executed graphs
+    profiles: list[dict] = []
 
     if num_workers == 1:
         # For a single worker, execute graphs sequentially
         for i, graph in enumerate(pruned_graphs):
-            artifacts.extend(_execute_graph(graph, num_threads=num_threads))
+            profiles.append(_execute_graph(graph, num_threads=num_threads))
             label = _subgraph_label(graph)
             logger.info(
                 f"Completed execution of subgraph {i + 1}/{n_graphs}: {label}"
@@ -196,10 +288,10 @@ def execute(
 
             # Collect results as they complete
             for i, future in enumerate(as_completed(futures)):
-                artifacts.extend(future.result())
+                profiles.append(future.result())
                 label = _subgraph_label(futures[future])
                 logger.info(
                     f"Completed execution of subgraph {i + 1}/{n_graphs}: {label}"
                 )
 
-    return artifacts
+    return profiles

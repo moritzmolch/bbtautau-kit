@@ -561,7 +561,8 @@ def write_histograms(
     Returns
     -------
     Artifacts
-        The artifacts containing the evaluated histograms.
+        Empty artifacts. The histograms are only written to the output file, so
+        that they are not transferred between processes.
     """
 
     # Get the output file and create output directory
@@ -591,7 +592,6 @@ def write_histograms(
     ROOT.RDF.RunGraphs(lazy_hists)
 
     # Write histograms to output file
-    hists = []
     root_file = ROOT.TFile.Open(
         output_file,
         "RECREATE",
@@ -620,12 +620,11 @@ def write_histograms(
         hist.SetName(hist_name)
         hist.SetTitle(hist_name)
         hist.Write()
-        hists.append((hist_spec, hist))
 
     # Safely close the output file
     root_file.Close()
 
-    return Artifacts(hists=hists)
+    return Artifacts()
 
 
 def write_snapshots(

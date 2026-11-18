@@ -247,7 +247,7 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
 
     # Run graph processing and production of output files
     graph_start = time()
-    execute(
+    profiles = execute(
         graphs,
         num_workers=cfg["graph_processing"]["num_workers"],
         num_threads=cfg["graph_processing"]["num_threads"],
@@ -283,7 +283,14 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
     if report is not None:
         report["subgraphs_wall_s"] = graph_wall_s
         report["memory"] = {"peak_rss_mb": round(_peak_rss_mb(), 3)}
-        report["totals"] = {"subgraphs": len(graphs), "run_s": graph_wall_s}
+        report["subgraphs"] = profiles
+        report["totals"] = {
+            "subgraphs": len(graphs),
+            "run_s": graph_wall_s,
+            "nodes_declared": sum(p["n_nodes"] for p in profiles),
+            "leaf_nodes": sum(p["n_leaf_nodes"] for p in profiles),
+            "events_processed": sum(p["events_processed"] for p in profiles),
+        }
         report["python"]["total_wall_s"] = round(time() - wall_start, 3)
 
     return report

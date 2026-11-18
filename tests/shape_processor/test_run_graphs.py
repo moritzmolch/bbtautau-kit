@@ -278,7 +278,7 @@ def mocks(monkeypatch):
             _faw("mc_proc"),
         ],
         dump_json=MagicMock(name="dump_json"),
-        execute=MagicMock(name="execute"),
+        execute=MagicMock(name="execute", return_value=[]),
         build_histograms=MagicMock(return_value=graphs),
         build_snapshots=MagicMock(return_value=graphs),
         build_binning=MagicMock(return_value=graphs),
@@ -522,6 +522,18 @@ class TestRunProfilingReport:
         assert report["totals"]["subgraphs"] == 2
         assert report["memory"]["peak_rss_mb"] > 0
         assert report["subgraphs"] == []
+
+    def test_report_contains_subgraph_profiles_and_summed_totals(self, mocks):
+        profile = {
+            "n_nodes": 5,
+            "n_leaf_nodes": 2,
+            "events_processed": 0,
+        }
+        mocks.execute.return_value = [profile, dict(profile, n_nodes=7)]
+        report = _run(*make_cfg(profiling=True))
+        assert report["subgraphs"] == mocks.execute.return_value
+        assert report["totals"]["nodes_declared"] == 12
+        assert report["totals"]["leaf_nodes"] == 4
 
     def test_cprofile_flag_is_recorded(self, mocks):
         cfg, profiling = make_cfg(profiling=True)

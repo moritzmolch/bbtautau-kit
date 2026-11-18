@@ -1,4 +1,5 @@
 import contextlib
+import time
 from concurrent.futures import Future
 from unittest.mock import MagicMock
 
@@ -8,6 +9,7 @@ from networkx import DiGraph
 from xyh.core.graph import builder, executor
 from xyh.core.graph.artifacts import Artifacts
 from xyh.core.graph.node import Node, Output
+from xyh.core.specs.specs import Binning, Histogram, Spec
 
 
 @pytest.fixture
@@ -102,12 +104,26 @@ class TestPruneGraph:
             leaf.hash,
         }
 
-    def test_prune_graph_returns_copy_with_node_data(self, make_node):
+    def test_prune_graph_all_nodes_required_returns_same_graph(self, make_node):
         root = make_node("root")
         graph = builder.build_graph_from_leaf_nodes([root])
         pruned = executor._prune_graph(graph)
-        assert pruned is not graph
+        assert pruned is graph
         assert pruned.nodes[root.hash]["node"] is root
+
+    def test_prune_graph_partial_pruning_returns_copy_with_node_data(
+        self, make_node, tmp_path
+    ):
+        root = make_node("root")
+        done = make_node(
+            "done", (root,), out_path=tmp_path / "d.root", exists=True
+        )
+        todo = make_node("todo", (root,), out_path=tmp_path / "t.root")
+        graph = builder.build_graph_from_leaf_nodes([done, todo])
+        pruned = executor._prune_graph(graph)
+        assert pruned is not graph
+        assert pruned.nodes[todo.hash]["node"] is todo
+        assert done.hash in graph
 
 
 class TestExecuteGraph:
@@ -154,16 +170,98 @@ class TestExecuteGraph:
         assert inputs[join.hash][b.hash].name == "b"
         assert set(inputs[unrelated.hash]) == {a.hash}
 
-    def test_execute_graph_returns_leaf_artifacts(self, calls, make_node):
+    def test_execute_graph_returns_profiling_dict_with_node_count(
+        self, calls, make_node
+    ):
         root = make_node("root")
         l1 = make_node("l1", (root,))
         l2 = make_node("l2", (root,))
         graph = builder.build_graph_from_leaf_nodes([l1, l2])
         result = executor._execute_graph(graph)
-        assert sorted(a.name for a in result) == ["l1", "l2"]
+        assert isinstance(result, dict)
+        assert result["n_nodes"] == 3
+        assert set(result["times_s"]) == {"declare", "run", "write", "total"}
+        assert result["memory"]["rss_mb_end"] > 0
+        assert result["events_processed"] == 0
+        assert result["leaf_nodes"] == []
 
-    def test_execute_graph_empty_graph_returns_empty_list(self, calls):
-        assert executor._execute_graph(DiGraph()) == []
+    def test_execute_graph_result_is_picklable_without_artifacts(
+        self, calls, make_node
+    ):
+        import pickle
+
+        graph = builder.build_graph_from_leaf_nodes([make_node("root")])
+        result = executor._execute_graph(graph)
+        assert pickle.loads(pickle.dumps(result)) == result
+
+    def test_execute_graph_reports_leaf_nodes_of_output_operations(
+        self, make_node, monkeypatch
+    ):
+        monkeypatch.setattr(
+            executor,
+            "get_operation_fn",
+            lambda node: lambda n, input_artifacts: Artifacts(),
+        )
+        root = make_node("root")
+        hist = Node(
+            operation="histogram",
+            data=Histogram(
+                binning=Binning(
+                    campaign="c",
+                    channel="ch",
+                    category="cat",
+                    variable="pt",
+                    bin_edges=[0, 1],
+                ),
+                dataset="ds",
+                process="p",
+                variation="nominal",
+            ),
+            parents=(root,),
+        )
+        graph = builder.build_graph_from_leaf_nodes([hist])
+        result = executor._execute_graph(graph)
+        assert result["n_leaf_nodes"] == 1
+        assert result["leaf_nodes"] == [
+            {
+                "campaign": "c",
+                "channel": "ch",
+                "category": "cat",
+                "dataset": "ds",
+                "process": "p",
+                "variation": "nominal",
+            }
+        ]
+
+    def test_execute_graph_write_operation_time_is_reported_as_run(
+        self, make_node, monkeypatch
+    ):
+        root = make_node("root")
+        writer = Node(
+            operation="write_histograms",
+            data=Spec(),
+            parents=(root,),
+        )
+        graph = builder.build_graph_from_leaf_nodes([writer])
+
+        def fake_get_operation_fn(node):
+            def op(n, input_artifacts):
+                if n.operation == "write_histograms":
+                    time.sleep(0.02)
+                return Artifacts()
+
+            return op
+
+        monkeypatch.setattr(executor, "get_operation_fn", fake_get_operation_fn)
+        times = executor._execute_graph(graph)["times_s"]
+        assert times["run"] >= 0.02
+        assert times["total"] >= times["run"]
+
+    def test_execute_graph_empty_graph_returns_profile_with_zero_nodes(
+        self, calls
+    ):
+        result = executor._execute_graph(DiGraph())
+        assert result["n_nodes"] == 0
         assert calls == []
 
     def test_execute_graph_default_threads_does_not_enable_implicit_mt(
@@ -220,11 +318,9 @@ class TestExecute:
         graph = builder.build_graph_from_leaf_nodes([done, todo])
         result = executor.execute([graph])
         assert calls == [root, todo]
-        assert [a.hash for a in result] == [todo.hash]
+        assert [p["n_nodes"] for p in result] == [2]
 
-    def test_execute_concatenates_leaf_artifacts_of_all_graphs(
-        self, calls, make_node
-    ):
+    def test_execute_returns_one_profile_per_graph(self, calls, make_node):
         g1 = builder.build_graph_from_leaf_nodes(
             [make_node("l1", (make_node("r1"),))]
         )
@@ -232,9 +328,8 @@ class TestExecute:
             [make_node("l2", (make_node("r2"),))]
         )
         result = executor.execute([g1, g2])
-        leaves = [n for n in calls if n.operation == "filter"]
-        assert [a.hash for a in result] == [n.hash for n in leaves]
         assert len(result) == 2
+        assert all(isinstance(p, dict) for p in result)
 
     def test_execute_no_graphs_returns_empty_list(self, calls):
         assert executor.execute([]) == []
@@ -319,13 +414,11 @@ class TestExecuteParallel:
             [n.hash] for n in two_graphs[1]
         )
 
-    def test_execute_parallel_returns_leaf_artifacts_of_all_graphs(
+    def test_execute_parallel_returns_profiles_of_all_graphs(
         self, calls, pool, two_graphs
     ):
         result = executor.execute(two_graphs[0], num_workers=2)
-        assert sorted(a.hash for a in result) == sorted(
-            n.hash for n in two_graphs[1]
-        )
+        assert [p["n_nodes"] for p in result] == [2, 2]
 
     def test_execute_parallel_skips_graphs_without_nodes(
         self, calls, pool, two_graphs

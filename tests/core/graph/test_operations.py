@@ -443,6 +443,13 @@ class TestWriteHistograms:
         operations.write_histograms(node, artifacts)
         root.TFile.Open.return_value.Close.assert_called_once_with()
 
+    def test_write_histograms_returns_no_histograms(
+        self, root, artifacts, setup
+    ):
+        node, *_ = setup
+        result = operations.write_histograms(node, artifacts)
+        assert result == {}
+
 
 @pytest.fixture
 def root_mock(monkeypatch):
