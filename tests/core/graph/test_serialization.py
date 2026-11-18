@@ -138,6 +138,8 @@ class TestGraphsToSpecs:
             "channel": "ch",
             "dataset": "ds1",
             "files": {"main": ["ds1.root"]},
+            "files_per_chunk": None,
+            "chunk": None,
         }
 
     def test_graphs_to_specs_filter_and_define_specs(self, hist_graphs):

@@ -1,4 +1,6 @@
+import logging
 import os
+from dataclasses import replace
 from unittest.mock import create_autospec
 
 import networkx as nx
@@ -6,6 +8,7 @@ import pytest
 
 from xyh.core.graph import builder
 from xyh.core.graph.node import Node
+from xyh.core.graph.serialization import histogram_keys
 from xyh.core.specs.specs import Context, Defines, Filter, HistogramsOutput
 from xyh.core.specs.storage import SpecsStorage
 
@@ -817,3 +820,90 @@ class TestNodeRegistry:
         leaves_a = _hist_leaves(context, storage, ["pt"], registry)
         leaves_b = _hist_leaves(context, storage, ["pt"], registry)
         assert leaves_a[0] is leaves_b[0]
+
+
+class TestChunking:
+    @pytest.fixture
+    def chunk_storage(self, storage, make_dataset):
+        storage.get_dataset_spec.side_effect = lambda ctx: replace(
+            make_dataset(
+                files={"main": [f"{i}.root" for i in range(5)]},
+            ),
+            files_per_chunk=2,
+        )
+        return storage
+
+    @staticmethod
+    def _nodes(graphs, operation):
+        return [
+            d["node"]
+            for g in graphs
+            for _, d in g.nodes(data=True)
+            if d["node"].operation == operation
+        ]
+
+    def test_histograms_graph_has_one_subgraph_per_chunk(
+        self, context, chunk_storage, tmp_path
+    ):
+        graphs = builder.build_histograms_graph(
+            [context], None, chunk_storage, tmp_path
+        )
+        assert len(graphs) == 3
+        inputs = self._nodes(graphs, "input_files")
+        assert sorted(n.data.chunk for n in inputs) == [(0, 3), (1, 3), (2, 3)]
+        paths = {
+            n.outputs["hists_file"].path
+            for n in self._nodes(graphs, "write_histograms")
+        }
+        assert len(paths) == 3
+
+    def test_histograms_graph_chunks_have_identical_histogram_keys(
+        self, context, chunk_storage, tmp_path
+    ):
+        graphs = builder.build_histograms_graph(
+            [context], None, chunk_storage, tmp_path
+        )
+        keys = [histogram_keys([g]) for g in graphs]
+        values = [tuple(v) for k in keys for v in k.values()]
+        assert len(values) == 3
+        assert len(set(values)) == 1
+        assert len(values[0]) == 2
+
+    def test_histograms_graph_chunk_has_full_chains(
+        self, context, chunk_storage, tmp_path
+    ):
+        (graph, *_) = builder.build_histograms_graph(
+            [context], None, chunk_storage, tmp_path
+        )
+        counts = {
+            op: len(self._nodes([graph], op))
+            for op in ("input_files", "define", "filter", "histogram")
+        }
+        assert counts == {
+            "input_files": 1,
+            "define": 1,
+            "filter": 2,
+            "histogram": 2,
+        }
+
+    def test_histograms_graph_without_files_per_chunk_is_not_split(
+        self, context, storage, tmp_path
+    ):
+        graphs = builder.build_histograms_graph(
+            [context], None, storage, tmp_path
+        )
+        assert len(graphs) == 1
+
+    def test_snapshots_graph_is_not_split(
+        self, context, chunk_storage, tmp_path, caplog
+    ):
+        with caplog.at_level(logging.DEBUG, logger=builder.__name__):
+            graphs = builder.build_snapshots_graph(
+                [context], None, chunk_storage, tmp_path
+            )
+        assert len(graphs) == 1
+        assert "Not splitting dataset ds" in caplog.text
+
+    def test_binning_graph_is_not_split(self, context, chunk_storage, tmp_path):
+        graphs = builder.build_binning_graph([context], chunk_storage, tmp_path)
+        assert len(graphs) == 1

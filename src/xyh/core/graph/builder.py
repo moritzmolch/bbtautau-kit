@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -10,6 +11,7 @@ from networkx import (
 )
 
 from xyh.core.graph.node import Node, Output
+from xyh.core.specs.dataset import split_dataset_spec
 from xyh.core.specs.specs import (
     Context,
     Defines,
@@ -20,6 +22,8 @@ from xyh.core.specs.specs import (
     Weight,
 )
 from xyh.core.specs.storage import SpecsStorage
+
+logger = logging.getLogger(__name__)
 
 
 class _NodeRegistry:
@@ -269,6 +273,7 @@ def _build_dataset_chains(
     specs_storage: SpecsStorage,
     registry: _NodeRegistry,
     with_weights: bool,
+    chunk: bool = False,
 ) -> list[_ContextChain]:
     """
     Build the chains of input file, define, and filter nodes for contexts.
@@ -278,6 +283,11 @@ def _build_dataset_chains(
     of the weight columns of all its contexts. The filter chain of each context
     hangs from this shared node, so the weights are defined once per dataset
     and evaluated at most once per event.
+
+    If `chunk` is set, datasets with `files_per_chunk` are split into chunks.
+    Each chunk gets its own input files and define nodes and its own copy of
+    the filter chains of all contexts of the dataset. Since the chunks have
+    different dataset specs, they end up in disjoint subgraphs.
 
     Parameters
     ----------
@@ -295,10 +305,17 @@ def _build_dataset_chains(
         Whether to define the weight columns. If `False`, no define node is
         created.
 
+    chunk : bool
+        Whether to split datasets into chunks. If `False`, datasets are never
+        split and a debug message is logged for datasets with
+        `files_per_chunk`. Default: `False`.
+
     Returns
     -------
     list[_ContextChain]
-        One entry per context, in the order of `contexts`.
+        The entries of each context, in the order of `contexts`. Each context
+        has one entry per chunk of its dataset, or one entry if the dataset is
+        not split.
     """
 
     # First pass: group the contexts by dataset and collect their weights
@@ -316,32 +333,48 @@ def _build_dataset_chains(
         )
 
     # Second pass: build the shared nodes and the filter chains
-    parents: dict[int, Node] = {}
+    parents: dict[int, list[Node]] = {}
     for digest, indices in dataset_contexts.items():
-        n = registry.node("input_files", dataset_specs[digest])
+        dataset_spec = dataset_specs[digest]
+        if chunk:
+            chunk_specs = split_dataset_spec(dataset_spec)
+        else:
+            chunk_specs = [dataset_spec]
+            if dataset_spec.files_per_chunk is not None:
+                logger.debug(
+                    "Not splitting dataset %s into chunks of %d files",
+                    dataset_spec.dataset,
+                    dataset_spec.files_per_chunk,
+                )
 
-        # Define the union of the weight columns of the dataset
-        defines: list[tuple[str, str]] = []
-        for i in indices:
-            context_weights = weights[i]
-            if context_weights is not None:
-                defines.extend(context_weights.defines)
-        if defines:
-            n = registry.node("define", Defines(columns=tuple(defines)), (n,))
+        for chunk_spec in chunk_specs:
+            n = registry.node("input_files", chunk_spec)
 
-        # Create the filter nodes of each context, deferred filters last
-        for i in indices:
-            node = n
-            filters = _order_filters(
-                specs_storage.get_filters_specs(contexts[i])
-            )
-            for filter_spec in filters:
-                node = registry.node("filter", filter_spec, (node,))
-            parents[i] = node
+            # Define the union of the weight columns of the dataset
+            defines: list[tuple[str, str]] = []
+            for i in indices:
+                context_weights = weights[i]
+                if context_weights is not None:
+                    defines.extend(context_weights.defines)
+            if defines:
+                n = registry.node(
+                    "define", Defines(columns=tuple(defines)), (n,)
+                )
+
+            # Create the filter nodes of each context, deferred filters last
+            for i in indices:
+                node = n
+                filters = _order_filters(
+                    specs_storage.get_filters_specs(contexts[i])
+                )
+                for filter_spec in filters:
+                    node = registry.node("filter", filter_spec, (node,))
+                parents.setdefault(i, []).append(node)
 
     return [
-        _ContextChain(context=c, node=parents[i], weights=weights[i])
+        _ContextChain(context=c, node=node, weights=weights[i])
         for i, c in enumerate(contexts)
+        for node in parents[i]
     ]
 
 
@@ -468,7 +501,10 @@ def build_histograms_graph(
     Build a directed graph of nodes for histogram creation.
 
     The result is returned as a list of graphs, which are disjoint from each
-    other and which can be processed independently.
+    other and which can be processed independently. Datasets with
+    `files_per_chunk` are split into chunks, each of which is a separate graph
+    with its own output file. The same histogram keys therefore occur in the
+    output files of all chunks and have to be summed when loading them.
 
     Parameters
     ----------
@@ -501,10 +537,10 @@ def build_histograms_graph(
 
     # Build the shared input, define, and filter nodes of all contexts
     chains = _build_dataset_chains(
-        contexts, spec_storage, registry, with_weights=True
+        contexts, spec_storage, registry, with_weights=True, chunk=True
     )
 
-    # Iterate over each context to build the corresponding leaf nodes
+    # Iterate over each context (and chunk) to build the leaf nodes
     for chain in chains:
         leaf_nodes = _build_context_nodes_for_histograms(
             chain=chain,

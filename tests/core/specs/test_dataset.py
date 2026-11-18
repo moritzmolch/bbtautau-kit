@@ -7,7 +7,12 @@ from types import SimpleNamespace
 import pytest
 
 from xyh.core.specs import dataset as dataset_module
-from xyh.core.specs.dataset import create_dataset_spec, create_dataset_specs
+from xyh.core.specs.dataset import (
+    create_dataset_spec,
+    create_dataset_specs,
+    split_dataset_spec,
+)
+from xyh.core.specs.specs import Dataset
 
 SERVER = "root://server.example//"
 BASE = Path("/store/ntuples")
@@ -49,8 +54,19 @@ def _campaign(name="camp", year=2024, postfix=None):
     )
 
 
-def _dataset(name="ds", nicks=("nick",)):
-    return SimpleNamespace(name=name, x=SimpleNamespace(nicks=list(nicks)))
+class _Aux(SimpleNamespace):
+    """Stand-in for the `order` aux proxy: attribute access and call."""
+
+    def __call__(self, key, *default):
+        if hasattr(self, key):
+            return getattr(self, key)
+        if default:
+            return default[0]
+        raise KeyError(key)
+
+
+def _dataset(name="ds", nicks=("nick",), **aux):
+    return SimpleNamespace(name=name, x=_Aux(nicks=list(nicks), **aux))
 
 
 def _main_dir(nick="nick", channel="tt", campaign="2024"):
@@ -253,3 +269,86 @@ class TestCreateDatasetSpecs:
             create_dataset_specs("p", {}, [], ["tt"], SERVER, BASE, TAG, [])
             == []
         )
+
+
+class TestFilesPerChunkAux:
+    def test_files_per_chunk_missing_aux_gives_none(self, listings):
+        listings[_main_dir()] = ["a.root"]
+        assert _spec().files_per_chunk is None
+
+    def test_files_per_chunk_aux_is_stored_on_spec(self, listings):
+        listings[_main_dir()] = ["a.root"]
+        spec = _spec(dataset=_dataset(files_per_chunk=5))
+        assert spec.files_per_chunk == 5
+        assert spec.chunk is None
+
+    @pytest.mark.parametrize("value", [0, -1, 1.5, "3", True])
+    def test_files_per_chunk_invalid_value_raises(self, listings, value):
+        listings[_main_dir()] = ["a.root"]
+        with pytest.raises(ValueError, match="files_per_chunk"):
+            _spec(dataset=_dataset(files_per_chunk=value))
+
+
+def _files(n, prefix="main"):
+    return [f"root://s//{prefix}/f{i}.root" for i in range(n)]
+
+
+def _dataset_spec(n=5, friends=None, files_per_chunk=2):
+    files = {"main": _files(n)}
+    for name, friend_files in (friends or {}).items():
+        files[name] = friend_files
+    return Dataset(
+        campaign="c",
+        channel="ch",
+        dataset="ds",
+        files=files,
+        files_per_chunk=files_per_chunk,
+    )
+
+
+class TestSplitDatasetSpec:
+    @pytest.mark.parametrize("size", [None, 5, 10])
+    def test_split_without_chunking_returns_same_spec(self, size):
+        spec = _dataset_spec(n=5, files_per_chunk=size)
+        assert split_dataset_spec(spec) == [spec]
+        assert split_dataset_spec(spec)[0] is spec
+
+    def test_split_slices_main_and_friends_with_same_indices(self):
+        spec = _dataset_spec(n=5, friends={"ff": _files(5, "ff")})
+        chunks = split_dataset_spec(spec)
+        assert [c.chunk for c in chunks] == [(0, 3), (1, 3), (2, 3)]
+        assert [len(c.files["main"]) for c in chunks] == [2, 2, 1]
+        assert [c.files["ff"] for c in chunks] == [
+            _files(5, "ff")[0:2],
+            _files(5, "ff")[2:4],
+            _files(5, "ff")[4:5],
+        ]
+        assert all(c.files_per_chunk == 2 for c in chunks)
+        assert sum((c.files["main"] for c in chunks), []) == _files(5)
+
+    def test_split_chunks_have_distinct_digests(self):
+        chunks = split_dataset_spec(_dataset_spec())
+        assert len({c.digest for c in chunks}) == len(chunks)
+
+    def test_split_keeps_empty_friend_empty(self):
+        spec = _dataset_spec(n=4, friends={"ff": []})
+        chunks = split_dataset_spec(spec)
+        assert [c.files["ff"] for c in chunks] == [[], []]
+
+    def test_split_friend_length_mismatch_raises(self):
+        spec = _dataset_spec(n=4, friends={"ff": _files(3, "ff")})
+        with pytest.raises(ValueError, match="friend 'ff' has 3 files"):
+            split_dataset_spec(spec)
+
+    def test_split_friend_basename_mismatch_raises(self):
+        friend = _files(4, "ff")
+        friend[1], friend[2] = friend[2], friend[1]
+        spec = _dataset_spec(n=4, friends={"ff": friend})
+        with pytest.raises(ValueError, match="file 1 of friend 'ff'"):
+            split_dataset_spec(spec)
+
+    def test_split_without_chunking_skips_alignment_check(self):
+        spec = _dataset_spec(
+            n=4, friends={"ff": _files(3, "ff")}, files_per_chunk=None
+        )
+        assert split_dataset_spec(spec) == [spec]

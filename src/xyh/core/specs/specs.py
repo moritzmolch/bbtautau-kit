@@ -111,6 +111,16 @@ class Dataset(Spec):
     files: dict[str, list[str]]
         Dictionary containing the input files for each subtree of the dataset.
 
+    files_per_chunk : int | None
+        Maximum number of main files per chunk. If set, the graph builder
+        splits the dataset into chunks which are processed as independent
+        subgraphs. `None` disables chunking. Default: `None`.
+
+    chunk : tuple[int, int] | None
+        For a chunk of a split dataset, the index of the chunk and the total
+        number of chunks. `None` for a dataset that is not split.
+        Default: `None`.
+
     Raises
     ------
     ValueError
@@ -121,6 +131,8 @@ class Dataset(Spec):
     channel: str
     dataset: str
     files: dict[str, list[str]]
+    files_per_chunk: int | None = None
+    chunk: tuple[int, int] | None = None
 
     def __post_init__(self):
         # Check if the main tree is present in the filemap
@@ -131,14 +143,15 @@ class Dataset(Spec):
             )
 
     def __repr__(self) -> str:
-        attributes = ", ".join(
-            [
-                f"campaign={self.campaign}",
-                f"channel={self.channel}",
-                f"dataset={self.dataset}",
-                f"files=<{', '.join(f for f in self.files)}>",
-            ]
-        )
+        parts = [
+            f"campaign={self.campaign}",
+            f"channel={self.channel}",
+            f"dataset={self.dataset}",
+            f"files=<{', '.join(f for f in self.files)}>",
+        ]
+        if self.chunk is not None:
+            parts.append(f"chunk={self.chunk}")
+        attributes = ", ".join(parts)
         return f"{self.__class__.__name__}<{attributes}>"
 
 

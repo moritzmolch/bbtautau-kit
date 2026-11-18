@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Collection, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import ROOT
@@ -72,7 +72,9 @@ def load_all(
     Returns
     -------
     list[TH1Wrapper]
-        A list of `TH1Wrapper` objects.
+        A list of `TH1Wrapper` objects with unique contexts. Histograms with
+        the same key in several files, as produced by chunks of a dataset, are
+        summed. The order is given by the first occurrence of each key.
     """
 
     # Detach ROOT histogram objects from files
@@ -89,7 +91,9 @@ def load_all(
         "variation": variations,
     }
 
-    histograms = []
+    # Histograms by key, in order of first occurrence. The same key can occur
+    # in several files if a dataset was processed in chunks.
+    loaded: dict[str, list[TH1Wrapper]] = {}
 
     for output_file, hist_keys in histogram_keys.items():
         # Construct the full path of the output file
@@ -121,7 +125,7 @@ def load_all(
                 raise ValueError(
                     f"Histogram {hist_key} not found in {output_file_path}"
                 )
-            histograms.append(
+            loaded.setdefault(hist_key, []).append(
                 TH1Wrapper(
                     campaign=campaign,
                     channel=channel,
@@ -136,7 +140,31 @@ def load_all(
 
         rf.Close()
 
-    return histograms
+    return [_sum_wrappers(wrappers) for wrappers in loaded.values()]
+
+
+def _sum_wrappers(wrappers: list[TH1Wrapper]) -> TH1Wrapper:
+    """
+    Sum wrappers of the same context into one wrapper.
+
+    Parameters
+    ----------
+    wrappers : list[TH1Wrapper]
+        The wrappers of the same context. Must not be empty.
+
+    Returns
+    -------
+    TH1Wrapper
+        The single wrapper itself, or a wrapper holding the sum of the
+        histograms. The input histograms are not modified.
+    """
+
+    if len(wrappers) == 1:
+        return wrappers[0]
+    return replace(
+        wrappers[0],
+        histogram=add_histograms([w.histogram for w in wrappers]),
+    )
 
 
 def filter_histograms(

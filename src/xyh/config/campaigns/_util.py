@@ -97,6 +97,7 @@ def add_dataset(
     campaign_inst: Campaign,
     name: str,
     nicks: list[str] | str,
+    files_per_chunk: int | None = None,
 ) -> Dataset:
     """
     Add a dataset to a campaign instance.
@@ -119,6 +120,11 @@ def add_dataset(
     nicks : list[str] | str
         The nicks of the dataset to be added. Can be provided as single string
         or as a list of strings if the dataset is composed of multiple nicks.
+
+    files_per_chunk : int | None
+        Maximum number of main files per chunk. Large datasets are split into
+        chunks that are processed as independent subgraphs. If `None`, the
+        dataset is not split. Default: `None`.
 
     Returns
     -------
@@ -188,6 +194,15 @@ def add_dataset(
     for f in ["nevents", "nfiles"]:
         sample_info[f] = sum(sample_info[f])
 
+    # Only set the chunking aux entry if it is requested
+    aux: dict = {
+        "nicks": nicks,
+        "xsec": sample_info["xsec"],
+        "generator_weight": sample_info["generator_weight"],
+    }
+    if files_per_chunk is not None:
+        aux["files_per_chunk"] = files_per_chunk
+
     # Create the new dataset
     dataset_inst = campaign_inst.add_dataset(
         name=name,
@@ -195,11 +210,7 @@ def add_dataset(
         is_data=(sample_info["sample_type"] == "data"),
         n_events=sample_info["nevents"],
         n_files=sample_info["nfiles"],
-        aux={
-            "nicks": nicks,
-            "xsec": sample_info["xsec"],
-            "generator_weight": sample_info["generator_weight"],
-        },
+        aux=aux,
     )
 
     return dataset_inst

@@ -1,6 +1,8 @@
 import itertools
 import logging
+import os
 import re
+from dataclasses import replace
 from typing import Any
 
 from omegaconf import DictConfig
@@ -12,6 +14,128 @@ from xyh.core.specs.specs import Dataset
 
 # Get the logger for this module
 logger = logging.getLogger(__name__)
+
+
+def _get_files_per_chunk(dataset_inst) -> int | None:
+    """
+    Read the optional `files_per_chunk` aux entry of a dataset instance.
+
+    Parameters
+    ----------
+    dataset_inst : order.Dataset
+        The dataset instance.
+
+    Returns
+    -------
+    int | None
+        The number of main files per chunk, `None` if not set.
+
+    Raises
+    ------
+    ValueError
+        If the value is neither `None` nor a positive integer.
+    """
+
+    value = dataset_inst.x("files_per_chunk", None)
+    if value is None:
+        return None
+
+    # Booleans are integers in Python, but no sensible chunk sizes
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(
+            f"Aux entry 'files_per_chunk' of dataset {dataset_inst.name} "
+            f"must be a positive integer or None, got {value!r}."
+        )
+    return value
+
+
+def _check_friend_alignment(files: dict[str, list[str]], name: str) -> None:
+    """
+    Check that all friend file lists are aligned with the main file list.
+
+    Friend trees are matched to the main tree by entry order, so each friend
+    list must have the same length and the same file basenames in the same
+    order as the main list. Empty friend lists are allowed, since friends
+    without files are ignored when the input files are loaded.
+
+    Parameters
+    ----------
+    files : dict[str, list[str]]
+        The file lists of the dataset.
+
+    name : str
+        The dataset name for error messages.
+
+    Raises
+    ------
+    ValueError
+        If a non-empty friend list is not aligned with the main list.
+    """
+
+    main_names = [os.path.basename(f) for f in files["main"]]
+    for key, friend_files in files.items():
+        if key == "main" or len(friend_files) == 0:
+            continue
+        if len(friend_files) != len(main_names):
+            raise ValueError(
+                f"Cannot split dataset {name} into chunks: friend '{key}' "
+                f"has {len(friend_files)} files, but the main tree has "
+                f"{len(main_names)}."
+            )
+        friend_names = [os.path.basename(f) for f in friend_files]
+        for i, (m, f) in enumerate(zip(main_names, friend_names, strict=True)):
+            if m != f:
+                raise ValueError(
+                    f"Cannot split dataset {name} into chunks: file {i} of "
+                    f"friend '{key}' is '{f}', but the main file is '{m}'."
+                )
+
+
+def split_dataset_spec(dataset_spec: Dataset) -> list[Dataset]:
+    """
+    Split a dataset spec into chunks of at most `files_per_chunk` main files.
+
+    All file lists (main and friends) are sliced with the same indices. Empty
+    friend lists stay empty in all chunks. If `files_per_chunk` is `None` or
+    not smaller than the number of main files, the spec is returned unchanged.
+
+    Parameters
+    ----------
+    dataset_spec : Dataset
+        The dataset spec to split.
+
+    Returns
+    -------
+    list[Dataset]
+        The chunk specs, or `[dataset_spec]` if the dataset is not split.
+
+    Raises
+    ------
+    ValueError
+        If the dataset is split and a friend list is not aligned with the main
+        list.
+    """
+
+    size = dataset_spec.files_per_chunk
+    n_files = len(dataset_spec.files["main"])
+    if size is None or size >= n_files:
+        return [dataset_spec]
+
+    _check_friend_alignment(dataset_spec.files, dataset_spec.dataset)
+
+    # Slice all lists with the same indices
+    starts = range(0, n_files, size)
+    return [
+        replace(
+            dataset_spec,
+            files={
+                key: files[start : start + size] if files else []
+                for key, files in dataset_spec.files.items()
+            },
+            chunk=(index, len(starts)),
+        )
+        for index, start in enumerate(starts)
+    ]
 
 
 def create_dataset_spec(
@@ -149,6 +273,7 @@ def create_dataset_spec(
         channel=channel_inst.name,
         dataset=dataset_inst.name,
         files=files,
+        files_per_chunk=_get_files_per_chunk(dataset_inst),
     )
     logger.debug(f"Created ntuple spec {dataset_spec}")
 
