@@ -46,15 +46,10 @@ class Wrapper(metaclass=WrapperMeta):
     def __init__(
         self,
         *args,
-        _instances: dict[str, "Wrapper"] | None = None,
         **kwargs,
     ):
         self._args = args
         self._kwargs = kwargs
-
-        # Wrapper instances created via `get_instance` share one dictionary of
-        # instances, since they all receive the same arguments
-        self._instances = {} if _instances is None else _instances
 
         # Set each keyword argument as attribute of the instance
         for key, value in kwargs.items():
@@ -115,33 +110,7 @@ class Wrapper(metaclass=WrapperMeta):
         return result
 
     def get_instance(self, cls_name: str):
-        """
-        Get the instance of another wrapper class for the same arguments.
-
-        The instances are created once per tree of wrappers and shared, since
-        the result of a wrapper only depends on its arguments and `nominal`
-        returns a copy.
-
-        Parameters
-        ----------
-        cls_name : str
-            The name of the registered Wrapper class.
-
-        Returns
-        -------
-        Wrapper
-            The instance of the class.
-        """
-
-        instance = self._instances.get(cls_name)
-        if instance is None:
-            instance = self.__class__.get_class(cls_name)(
-                *self._args,
-                _instances=self._instances,
-                **self._kwargs,
-            )
-            self._instances[cls_name] = instance
-        return instance
+        return self.__class__.get_class(cls_name)(*self._args, **self._kwargs)
 
     @classmethod
     def wrap(
