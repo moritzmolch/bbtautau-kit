@@ -907,3 +907,39 @@ class TestChunking:
     def test_binning_graph_is_not_split(self, context, chunk_storage, tmp_path):
         graphs = builder.build_binning_graph([context], chunk_storage, tmp_path)
         assert len(graphs) == 1
+
+
+class TestNodeRegistryLookup:
+    def test_node_hit_returns_same_object_without_constructing_node(
+        self, make_filter, monkeypatch
+    ):
+        registry = builder._NodeRegistry()
+        first = registry.node("filter", make_filter(name="f"))
+
+        # A distinct but equal spec must hit without creating a candidate
+        def _fail(*args, **kwargs):
+            raise AssertionError("Node constructed on a registry hit")
+
+        monkeypatch.setattr(builder, "Node", _fail)
+        second = registry.node("filter", make_filter(name="f"))
+
+        assert second is first
+        assert len(registry) == 1
+
+    def test_node_miss_for_different_parents_creates_new_node(
+        self, make_filter
+    ):
+        registry = builder._NodeRegistry()
+        a = registry.node("filter", make_filter(name="a"))
+        b = registry.node("filter", make_filter(name="b"))
+        c1 = registry.node("filter", make_filter(name="c"), (a,))
+        c2 = registry.node("filter", make_filter(name="c"), (b,))
+
+        assert c1 is not c2
+        assert c1.hash != c2.hash
+
+    def test_node_key_agrees_with_node_hash(self, make_filter):
+        registry = builder._NodeRegistry()
+        spec = make_filter(name="f")
+        node = registry.node("filter", spec)
+        assert node.hash == Node(operation="filter", data=spec).hash

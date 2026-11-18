@@ -28,16 +28,19 @@ logger = logging.getLogger(__name__)
 
 class _NodeRegistry:
     """
-    Registry that interns nodes by their hash.
+    Registry that interns nodes by the ingredients of their hash.
 
     Nodes with identical operation, data, parents, and outputs have the same
-    hash. The registry returns the first node object that was created for a
-    hash, so that identical chains of operations share the same node objects
-    and their cached hashes. A registry is local to one graph build.
+    hash. The registry looks up nodes by a cheap key made of exactly these
+    ingredients (the spec digest, the parent hashes and the output paths) and
+    only constructs a `Node` on a miss. It returns the first node object that
+    was created for a key, so that identical chains of operations share the
+    same node objects and their cached hashes. A registry is local to one
+    graph build.
     """
 
     def __init__(self):
-        self._nodes: dict[str, Node] = {}
+        self._nodes: dict[tuple, Node] = {}
 
     def __len__(self) -> int:
         return len(self._nodes)
@@ -69,16 +72,29 @@ class _NodeRegistry:
         Returns
         -------
         Node
-            The existing node with the same hash, or the new node.
+            The existing node with the same key, or the new node.
         """
 
-        candidate = Node(
-            operation=operation,
-            data=data,
-            parents=parents,
-            outputs=outputs or {},
+        # The key contains the same ingredients as `Node.hash`, but is cheaper
+        # to compute because the digests and hashes are cached on the specs and
+        # the parent nodes
+        outputs = outputs or {}
+        key = (
+            operation,
+            data.digest,
+            tuple(p.hash for p in parents),
+            tuple(sorted((k, v.path) for k, v in outputs.items())),
         )
-        return self._nodes.setdefault(candidate.hash, candidate)
+        node = self._nodes.get(key)
+        if node is None:
+            node = Node(
+                operation=operation,
+                data=data,
+                parents=parents,
+                outputs=outputs,
+            )
+            self._nodes[key] = node
+        return node
 
 
 def build_graph_from_leaf_nodes(

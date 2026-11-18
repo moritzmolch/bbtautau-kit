@@ -297,3 +297,53 @@ class TestHistogramKeys:
             [_context("ds1")], None, storage, tmp_path
         )
         assert serialization.histogram_keys(graphs) == {}
+
+
+class TestGraphsToSpecsEquivalence:
+    def test_graphs_to_specs_matches_composed_graph_output(self, hist_graphs):
+        from networkx import compose_all
+        from networkx.readwrite import json_graph
+
+        specs = serialization.graphs_to_specs(hist_graphs)
+
+        # Reference: the previous implementation based on `compose_all`
+        combined = compose_all(hist_graphs)
+        from networkx import DiGraph
+
+        reference = DiGraph()
+        for node_hash, attributes in combined.nodes(data=True):
+            node = attributes["node"]
+            reference.add_node(
+                node_hash,
+                type=serialization._TYPE_NAMES[node.operation],
+                spec=serialization._node_spec(node, combined),
+            )
+        reference.add_edges_from(combined.edges)
+        expected = json_graph.node_link_data(reference)
+
+        assert specs["nodes"] == expected["nodes"]
+        assert {(e["source"], e["target"]) for e in specs["edges"]} == {
+            (e["source"], e["target"]) for e in expected["edges"]
+        }
+        assert len(specs["edges"]) == len(expected["edges"])
+
+    def test_graphs_to_specs_overlapping_graphs_list_nodes_once(
+        self, hist_graphs
+    ):
+        specs = serialization.graphs_to_specs(hist_graphs + hist_graphs)
+        ids = [n["id"] for n in specs["nodes"]]
+        assert len(ids) == len(set(ids))
+
+    def test_graphs_to_specs_shares_input_files_spec_per_dataset(
+        self, hist_graphs
+    ):
+        cache = {}
+        nodes = [
+            attrs["node"]
+            for g in hist_graphs
+            for _, attrs in g.nodes(data=True)
+            if attrs["node"].operation == "input_files"
+        ]
+        first = serialization._node_spec(nodes[0], hist_graphs[0], cache)
+        again = serialization._node_spec(nodes[0], hist_graphs[0], cache)
+        assert first is again
