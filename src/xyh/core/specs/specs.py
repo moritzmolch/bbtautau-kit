@@ -1,4 +1,8 @@
-from dataclasses import dataclass, field
+import hashlib
+import json
+from dataclasses import dataclass, field, fields
+from functools import cached_property
+from typing import Any
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
@@ -25,7 +29,62 @@ class Spec:
     computational graph.
     """
 
-    pass
+    @cached_property
+    def digest(self) -> str:
+        """
+        Content-based digest of the spec.
+
+        The digest is the SHA-256 hash of a canonical JSON payload consisting
+        of the class name and the dataclass fields of the spec. Nested specs
+        enter the payload through their own (cached) digest, so every spec
+        object is serialized only once. Specs with equal class and content
+        have equal digests.
+
+        Returns
+        -------
+        str
+            The hexadecimal SHA-256 digest of the spec.
+        """
+
+        # Build the canonical payload from the class name and the fields
+        payload = {
+            "class": type(self).__name__,
+            "fields": {
+                f.name: _digest_value(getattr(self, f.name))
+                for f in fields(self)
+            },
+        }
+
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, default=str).encode()
+        ).hexdigest()
+
+
+def _digest_value(value: Any) -> Any:
+    """
+    Replace nested specs by their digests for the digest payload.
+
+    Specs inside lists, tuples, and dictionaries are replaced recursively.
+    All other values are returned unchanged.
+
+    Parameters
+    ----------
+    value : Any
+        The field value of a spec.
+
+    Returns
+    -------
+    Any
+        The value with all nested specs replaced by their digest.
+    """
+
+    if isinstance(value, Spec):
+        return value.digest
+    if isinstance(value, (list, tuple)):
+        return [_digest_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _digest_value(v) for k, v in value.items()}
+    return value
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)

@@ -1,7 +1,7 @@
 import hashlib
 import json
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from functools import cached_property
 
 from xyh.core.specs.specs import Spec
@@ -105,16 +105,18 @@ class Node:
         str
             The hash of the node.
         """
+        # Only cheap, cached ingredients enter the payload: the digest of the
+        # spec, the hashes of the parents, and the sorted output paths
         return hashlib.sha256(
             json.dumps(
                 {
                     "operation": self.operation,
-                    "data": asdict(self.data),
+                    "data": self.data.digest,
                     "parents": [p.hash for p in self.parents],
-                    "outputs": {k: asdict(v) for k, v in self.outputs.items()},
+                    "outputs": sorted(
+                        (k, v.path) for k, v in self.outputs.items()
+                    ),
                 },
-                sort_keys=True,
-                default=str,
             ).encode()
         ).hexdigest()
 

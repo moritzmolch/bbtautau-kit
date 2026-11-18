@@ -606,3 +606,44 @@ class TestBuildHistogramsGraphVariables:
             if d["node"].operation == "histogram"
         )
         assert variables == ["eta", "pt"]
+
+
+class TestNodeRegistry:
+    def test_node_same_content_returns_same_object(self, make_filter):
+        registry = builder._NodeRegistry()
+        a = registry.node("filter", make_filter())
+        b = registry.node("filter", make_filter())
+        assert a is b
+        assert len(registry) == 1
+
+    def test_node_different_content_returns_different_objects(
+        self, make_filter
+    ):
+        registry = builder._NodeRegistry()
+        a = registry.node("filter", make_filter(expression="x > 0"))
+        b = registry.node("filter", make_filter(expression="x > 1"))
+        assert a is not b
+        assert len(registry) == 2
+
+    def test_node_registries_are_independent(self, make_filter):
+        a = builder._NodeRegistry().node("filter", make_filter())
+        b = builder._NodeRegistry().node("filter", make_filter())
+        assert a is not b
+        assert a.hash == b.hash
+
+    def test_identical_chains_share_node_objects(self, context, storage):
+        registry = builder._NodeRegistry()
+        f = builder._build_context_nodes_for_filters_and_weights_operations
+        a = f(context, storage, registry)
+        b = f(context, storage, registry)
+        assert a is b
+        assert a.parents[0] is b.parents[0]
+
+    def test_histogram_leaves_of_identical_contexts_share_parent(
+        self, context, storage
+    ):
+        registry = builder._NodeRegistry()
+        f = builder._build_context_nodes_for_histograms
+        leaves_a = f(context, storage, ["pt"], registry)
+        leaves_b = f(context, storage, ["pt"], registry)
+        assert leaves_a[0] is leaves_b[0]

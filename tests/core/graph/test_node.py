@@ -151,3 +151,43 @@ class TestNodeOutputs:
             outputs={"f": Output(path="/a")},
         )
         assert a.hash != b.hash
+
+
+def test_node_hash_depends_on_parents(make_filter):
+    p1 = Node(operation="filter", data=make_filter(name="p1"))
+    p2 = Node(operation="filter", data=make_filter(name="p2"))
+    a = Node(operation="filter", data=make_filter(), parents=(p1,))
+    b = Node(operation="filter", data=make_filter(), parents=(p2,))
+    assert a.hash != b.hash
+
+
+def test_node_hash_depends_on_outputs(make_filter):
+    a = Node(
+        operation="filter",
+        data=make_filter(),
+        outputs={"out": Output(path="a.root")},
+    )
+    b = Node(
+        operation="filter",
+        data=make_filter(),
+        outputs={"out": Output(path="b.root")},
+    )
+    c = Node(operation="filter", data=make_filter())
+    assert len({a.hash, b.hash, c.hash}) == 3
+
+
+def test_node_hash_output_order_does_not_matter(make_filter):
+    o1, o2 = Output(path="a"), Output(path="b")
+    a = Node(operation="filter", data=make_filter(), outputs={"x": o1, "y": o2})
+    b = Node(operation="filter", data=make_filter(), outputs={"y": o2, "x": o1})
+    assert a.hash == b.hash
+
+
+def test_node_hash_uses_spec_digest_not_asdict(make_filter, monkeypatch):
+    import xyh.core.graph.node as node_module
+
+    def fail(*args, **kwargs):
+        raise AssertionError("asdict must not be used")
+
+    monkeypatch.setattr(node_module, "asdict", fail, raising=False)
+    assert Node(operation="filter", data=make_filter()).hash

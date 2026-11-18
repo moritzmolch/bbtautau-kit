@@ -19,6 +19,61 @@ from xyh.core.specs.specs import (
 from xyh.core.specs.storage import SpecsStorage
 
 
+class _NodeRegistry:
+    """
+    Registry that interns nodes by their hash.
+
+    Nodes with identical operation, data, parents, and outputs have the same
+    hash. The registry returns the first node object that was created for a
+    hash, so that identical chains of operations share the same node objects
+    and their cached hashes. A registry is local to one graph build.
+    """
+
+    def __init__(self):
+        self._nodes: dict[str, Node] = {}
+
+    def __len__(self) -> int:
+        return len(self._nodes)
+
+    def node(
+        self,
+        operation: str,
+        data: Spec,
+        parents: tuple[Node, ...] = (),
+        outputs: dict[str, Output] | None = None,
+    ) -> Node:
+        """
+        Return the node for the given arguments, creating it if necessary.
+
+        Parameters
+        ----------
+        operation : str
+            The operation of the node.
+
+        data : Spec
+            The spec data of the node.
+
+        parents : tuple[Node, ...]
+            The parent nodes. Default: `()`.
+
+        outputs : dict[str, Output] | None
+            The outputs of the node. Default: `None`.
+
+        Returns
+        -------
+        Node
+            The existing node with the same hash, or the new node.
+        """
+
+        candidate = Node(
+            operation=operation,
+            data=data,
+            parents=parents,
+            outputs=outputs or {},
+        )
+        return self._nodes.setdefault(candidate.hash, candidate)
+
+
 def build_graph_from_leaf_nodes(
     leaf_nodes: list[Node],
 ) -> DiGraph:
@@ -69,6 +124,7 @@ def build_graph_from_leaf_nodes(
 def _build_context_nodes_for_filters_and_weights_operations(
     context: Context,
     specs_storage: SpecsStorage,
+    registry: _NodeRegistry | None = None,
 ) -> Node:
     """
     Build chain of nodes from input file loading, filter operations, and weight
@@ -87,6 +143,10 @@ def _build_context_nodes_for_filters_and_weights_operations(
         The storage containing specifications for datasets, filters, weights,
         and histograms.
 
+    registry : _NodeRegistry
+        The registry used to share identical nodes between contexts. If
+        `None`, a new registry is created.
+
     Returns
     -------
     Node
@@ -95,34 +155,23 @@ def _build_context_nodes_for_filters_and_weights_operations(
     """
 
     # Create the input file node
+    if registry is None:
+        registry = _NodeRegistry()
     dataset_spec = specs_storage.get_dataset_spec(context)
-    n = Node(
-        operation="input_files",
-        data=dataset_spec,
-    )
+    n = registry.node("input_files", dataset_spec)
 
     # Create filter nodes
     for filter_spec in specs_storage.get_filters_specs(context):
-        n = Node(
-            operation="filter",
-            data=filter_spec,
-            parents=(n,),
-        )
+        n = registry.node("filter", filter_spec, (n,))
 
     # Create the weight nodes
     weights_spec = specs_storage.get_weights_specs(context)
     for weight_spec in weights_spec:
-        n = Node(
-            operation="weight",
-            data=weight_spec,
-            parents=(n,),
-        )
+        n = registry.node("weight", weight_spec, (n,))
 
     # Create the total weight multiplication node
-    n = Node(
-        operation="weight_product",
-        data=WeightProduct(weights=weights_spec),
-        parents=(n,),
+    n = registry.node(
+        "weight_product", WeightProduct(weights=weights_spec), (n,)
     )
 
     return n
@@ -132,6 +181,7 @@ def _build_context_nodes_for_histograms(
     context: Context,
     spec_storage: SpecsStorage,
     variables: list[str] | None,
+    registry: _NodeRegistry | None = None,
 ) -> list[Node]:
     """
     Build chain of nodes from input file loading, filter operations, weight
@@ -158,9 +208,12 @@ def _build_context_nodes_for_histograms(
     """
 
     # Construct the chain of nodes for input files, filters, and weights
+    if registry is None:
+        registry = _NodeRegistry()
     n = _build_context_nodes_for_filters_and_weights_operations(
         context=context,
         specs_storage=spec_storage,
+        registry=registry,
     )
 
     # Create the histogram nodes
@@ -169,13 +222,7 @@ def _build_context_nodes_for_histograms(
         variables = spec_storage.get_variables(context)
     for variable in variables:
         histogram_spec = spec_storage.get_histogram_spec(context, variable)
-        leaf_nodes.append(
-            Node(
-                operation="histogram",
-                data=histogram_spec,
-                parents=(n,),
-            )
-        )
+        leaf_nodes.append(registry.node("histogram", histogram_spec, (n,)))
 
     return leaf_nodes
 
@@ -185,6 +232,7 @@ def _build_context_nodes_for_snapshot(
     spec_storage: SpecsStorage,
     columns: list[str] | None,
     output_dir: Path,
+    registry: _NodeRegistry | None = None,
 ) -> Node:
     """
     Build chain of nodes from input file loading, filter operations, weight
@@ -215,9 +263,12 @@ def _build_context_nodes_for_snapshot(
     """
 
     # Construct the chain of nodes for input files, filters, and weights
+    if registry is None:
+        registry = _NodeRegistry()
     n = _build_context_nodes_for_filters_and_weights_operations(
         context=context,
         specs_storage=spec_storage,
+        registry=registry,
     )
 
     # Construct snapshot data and output objects
@@ -242,12 +293,7 @@ def _build_context_nodes_for_snapshot(
     }
 
     # Create the snapshot node
-    n = Node(
-        operation="snapshot",
-        data=data,
-        parents=(n,),
-        outputs=outputs,
-    )
+    n = registry.node("snapshot", data, (n,), outputs)
 
     return n
 
@@ -288,8 +334,10 @@ def build_histograms_graph(
         List of disjoint processing graphs for histogram creation.
     """
 
-    # Create a list to hold all leaf nodes for the graph
+    # Create a list to hold all leaf nodes for the graph and a registry that
+    # shares identical nodes between contexts
     all_leaf_nodes = []
+    registry = _NodeRegistry()
 
     # Iterate over each context to build the corresponding nodes
     for context in contexts:
@@ -298,6 +346,7 @@ def build_histograms_graph(
             context=context,
             spec_storage=spec_storage,
             variables=variables,
+            registry=registry,
         )
 
         # Add the leaf nodes to the overall list
@@ -387,8 +436,10 @@ def build_snapshots_graph(
         List of disjoint processing graphs for snapshot creation.
     """
 
-    # Create a list to hold all leaf nodes for the graph
+    # Create a list to hold all leaf nodes for the graph and a registry that
+    # shares identical nodes between contexts
     all_leaf_nodes = []
+    registry = _NodeRegistry()
 
     # Iterate over each context to build the corresponding nodes
     for context in contexts:
@@ -398,6 +449,7 @@ def build_snapshots_graph(
             columns=columns,
             spec_storage=spec_storage,
             output_dir=output_dir,
+            registry=registry,
         )
 
         # Add the leaf node to the overall list
@@ -476,11 +528,13 @@ def build_binning_graph(
     """
 
     all_leaf_nodes = []
+    registry = _NodeRegistry()
     for context in contexts:
         # Construct the chain of nodes for input files, filters, and weights
         n = _build_context_nodes_for_filters_and_weights_operations(
             context=context,
             specs_storage=spec_storage,
+            registry=registry,
         )
 
         # Create one binning node per variable
@@ -490,11 +544,11 @@ def build_binning_graph(
             else spec_storage.get_variables(context)
         ):
             all_leaf_nodes.append(
-                Node(
-                    operation="binning",
-                    data=spec_storage.get_histogram_spec(context, variable),
-                    parents=(n,),
-                    outputs={
+                registry.node(
+                    "binning",
+                    spec_storage.get_histogram_spec(context, variable),
+                    (n,),
+                    {
                         "binning_file": Output(
                             path=os.path.join(
                                 output_dir,
