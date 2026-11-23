@@ -369,3 +369,89 @@ class TestMergeHistogramsSkippedProcesses:
         )
         with pytest.raises(ValueError):
             _run(tmp_path)
+
+
+class TestMergeHistogramsPerPair:
+    def test_load_all_called_once_per_pair_with_keys_loaded_once(
+        self, tmp_path, setup, monkeypatch
+    ):
+        setup.inventories["tt"] = _inventory("tt")
+        setup.inventories["et"] = _inventory("et")
+        contents = {}
+        for channel in ("tt", "et"):
+            for ds in ("ds1", "ds2"):
+                contents[_key("proc", ds, channel=channel)] = [1.0]
+        _write_inputs(tmp_path, contents)
+
+        calls = []
+        real_load_all = merging.load_all
+
+        def spy_load_all(*args, **kwargs):
+            calls.append(kwargs)
+            return real_load_all(*args, **kwargs)
+
+        json_loads = []
+        real_load_json = merging.load_json
+
+        def spy_load_json(path):
+            json_loads.append(path)
+            return real_load_json(path)
+
+        monkeypatch.setattr(merging, "load_all", spy_load_all)
+        monkeypatch.setattr(merging, "load_json", spy_load_json)
+        out = _read(_run(tmp_path, channels=["tt", "et"]))
+
+        assert [(c["campaigns"], c["channels"]) for c in calls] == [
+            (["c"], ["tt"]),
+            (["c"], ["et"]),
+        ]
+        assert all(c["variables"] == ["pt"] for c in calls)
+        assert len(json_loads) == 1
+        assert sorted(out) == [
+            "c/et/cat/proc/pt__nominal",
+            "c/tt/cat/proc/pt__nominal",
+        ]
+
+    def test_missing_histogram_error_names_context(self, tmp_path, setup):
+        setup.inventories["tt"] = _inventory("tt")
+        _write_inputs(tmp_path, {_key("proc", "ds1"): [1]})  # ds2 missing
+        with pytest.raises(ValueError, match="dataset ds2") as exc_info:
+            _run(tmp_path)
+        message = str(exc_info.value)
+        for part in (
+            "campaign c",
+            "channel tt",
+            "category cat",
+            "process proc",
+        ):
+            assert part in message
+
+    def test_processes_and_datasets_evaluated_once_per_pair(
+        self, tmp_path, setup, monkeypatch, datasets
+    ):
+        setup.inventories["tt"] = _inventory("tt", categories=("a", "b"))
+        calls = {"process": 0, "dataset": 0}
+
+        def gen_processes(inv):
+            calls["process"] += 1
+            return list(inv.processes)
+
+        def gen_datasets(inv, process):
+            calls["dataset"] += 1
+            return [SimpleNamespace(name=d) for d in datasets[process.name]]
+
+        monkeypatch.setattr(merging, "gen_process_insts", gen_processes)
+        monkeypatch.setattr(merging, "gen_dataset_insts", gen_datasets)
+        monkeypatch.setattr(
+            merging, "default_variations", [make_variation("up")]
+        )
+        contents = {}
+        for category in ("a", "b"):
+            for variation in ("nominal", "up"):
+                for ds in ("ds1", "ds2"):
+                    contents[f"c/tt/{category}/proc/{ds}/pt__{variation}"] = [
+                        1.0
+                    ]
+        _write_inputs(tmp_path, contents)
+        _run(tmp_path, categories=["a", "b"])
+        assert calls == {"process": 1, "dataset": 1}

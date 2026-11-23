@@ -49,6 +49,7 @@ def load_all(
     channels: Collection[str] | None = None,
     variables: Collection[str] | None = None,
     variations: Collection[str] | None = None,
+    histogram_keys: dict[str, list[str]] | None = None,
 ) -> list[TH1Wrapper]:
     """
     Load all histograms from graph output files of a production campaign.
@@ -69,6 +70,12 @@ def load_all(
         long for large productions. Keys that do not have the expected form
         are never filtered out, so that they still raise.
 
+    histogram_keys : dict[str, list[str]] | None, optional
+        Mapping of output file names to the histogram keys they contain, as
+        stored in `histogram_keys.json.gz`. If given, it is used instead of
+        reading the file, which avoids parsing it again when `load_all` is
+        called repeatedly.
+
     Returns
     -------
     list[TH1Wrapper]
@@ -81,8 +88,10 @@ def load_all(
     ROOT.TH1.AddDirectory(0)
 
     # Load the histogram keys and corresponding files from the JSON file
-    histogram_keys_file = histograms_dir / "histogram_keys.json.gz"
-    histogram_keys = load_json(histogram_keys_file)
+    if histogram_keys is None:
+        histogram_keys_file = histograms_dir / "histogram_keys.json.gz"
+        histogram_keys = load_json(histogram_keys_file)
+    assert histogram_keys is not None
 
     selection = {
         "campaign": campaigns,
@@ -426,3 +435,27 @@ def index_histograms(
         key = (h.campaign, h.channel, h.category, h.variable, h.variation)
         index.setdefault(key, []).append(h)
     return index
+
+
+def index_histograms_by_key(
+    histograms: list[TH1Wrapper],
+) -> dict[tuple[str, str, str, str, str, str, str], TH1Wrapper]:
+    """
+    Index histograms by their full context.
+
+    The key is (campaign, channel, category, variable, variation, process,
+    dataset), so that a lookup replaces a linear scan as done by
+    `get_histogram`. If several histograms share a key, the last one is kept.
+    """
+    return {
+        (
+            h.campaign,
+            h.channel,
+            h.category,
+            h.variable,
+            h.variation,
+            h.process,
+            h.dataset,
+        ): h
+        for h in histograms
+    }

@@ -167,6 +167,28 @@ class TestLoadAll:
         (group,) = index[("c", "ch", "cat", "pt", "nominal")]
         assert _contents(group.histogram) == [3.0]
 
+    def test_load_all_given_histogram_keys_used_instead_of_keys_file(
+        self, tmp_path, write_root_file
+    ):
+        key = "c/ch/cat/proc/ds/pt__nominal"
+        write_root_file(tmp_path / "h.root", {key: (1.0,)})
+        # No keys file exists in the directory
+        (w,) = util.load_all(tmp_path, histogram_keys={"h.root": [key]})
+        assert (w.process, w.dataset) == ("proc", "ds")
+
+    def test_load_all_given_histogram_keys_still_filtered_by_selection(
+        self, tmp_path, write_root_file
+    ):
+        keys = [
+            "c1/ch/cat/proc/ds/pt__nominal",
+            "c2/ch/cat/proc/ds/pt__nominal",
+        ]
+        write_root_file(tmp_path / "h.root", dict.fromkeys(keys, (1.0,)))
+        result = util.load_all(
+            tmp_path, campaigns=["c2"], histogram_keys={"h.root": keys}
+        )
+        assert [w.campaign for w in result] == ["c2"]
+
     def test_load_all_empty_keys_file_returns_empty_list(
         self, tmp_path, keys_file
     ):
@@ -314,3 +336,21 @@ class TestAddHistograms:
         total = util.add_histograms([h])
         assert total is not h
         assert _contents(total) == [1.0, 2.0]
+
+
+class TestIndexHistogramsByKey:
+    def test_index_histograms_by_key_maps_full_context_to_wrapper(
+        self, make_wrapper
+    ):
+        w = make_wrapper()
+        index = util.index_histograms_by_key([w])
+        key = (
+            w.campaign,
+            w.channel,
+            w.category,
+            w.variable,
+            w.variation,
+            w.process,
+            w.dataset,
+        )
+        assert index == {key: w}
