@@ -5,6 +5,7 @@ dataset_specs_file: data/output/${tags.shapes_tag}/specs/datasets.json.gz
 filters_and_weights_specs_file: data/output/${tags.shapes_tag}/specs/filters_and_weights.json.gz
 binning_specs_file: data/output/${tags.shapes_tag}/specs/binnings.json.gz
 graph_specs_file: data/output/${tags.shapes_tag}/specs/graphs.json.gz
+shift_columns_file: data/output/${tags.shapes_tag}/specs/shift_columns.json.gz
 
 # Histogram creation
 histograms_dir: data/output/${tags.shapes_tag}/histograms
