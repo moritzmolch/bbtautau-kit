@@ -294,6 +294,13 @@ class FiltersAndWeights(Spec):
 
     weights : list[Weight]
         List of weight specifications.
+
+    column_map : tuple[tuple[str, str], ...]
+        Pairs of nominal column and shifted column that a systematic shift
+        substituted in this context. Only pairs that are used by the filters,
+        weights, or variables of the context are included, so the map is empty
+        for all other contexts. The variables of the context are rewritten with
+        the same map. Default: `()`.
     """
 
     campaign: str
@@ -304,6 +311,7 @@ class FiltersAndWeights(Spec):
     variation: str
     filters: list[Filter]
     weights: list[Weight]
+    column_map: tuple[tuple[str, str], ...] = ()
 
     def __repr__(self) -> str:
         attributes = ", ".join(

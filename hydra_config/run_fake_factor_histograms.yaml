@@ -4,6 +4,7 @@ defaults:
 - base/artifacts@artifacts
 - base/ntuples@ntuples
 - base/tags@tags
+- base/systematics@systematics
 - inventory: default
 - _self_
 

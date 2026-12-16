@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from order import Channel
 
+from xyh.core import systematics as systematics_module
 from xyh.core.specs import filters_and_weights as module
 from xyh.core.specs.filters_and_weights import (
     create_filters_and_weights_spec,
@@ -56,7 +57,9 @@ def insts():
 @pytest.fixture
 def set_variations(monkeypatch):
     def _set(*variations):
-        monkeypatch.setattr(module, "default_variations", list(variations))
+        monkeypatch.setattr(
+            systematics_module, "default_variations", list(variations)
+        )
 
     _set()
     return _set
@@ -387,3 +390,175 @@ class TestSpecInterning:
         )
         assert nominal_filters == OrderedDict(f="x")
         assert nominal_weights == OrderedDict(w="1")
+
+
+class TestCreateShiftedSpecs:
+    """Shifted contexts created from systematics."""
+
+    @pytest.fixture
+    def shifts(self):
+        from xyh.config.systematics import NtupleShift
+
+        return [
+            NtupleShift(name="jes", shift="jes_stem"),
+            NtupleShift(name="pu", shift="pu_stem"),
+            NtupleShift(name="gone", shift="gone_stem"),
+        ]
+
+    @pytest.fixture
+    def columns(self):
+        return {
+            "jes_stemUp": frozenset({"pt", "n_bjets"}),
+            "jes_stemDown": frozenset({"pt", "n_bjets"}),
+            "pu_stemUp": frozenset({"puweight"}),
+            "pu_stemDown": frozenset({"puweight"}),
+        }
+
+    @pytest.fixture
+    def cfg(self):
+        from xyh.config.systematics import SystematicsConfig
+
+        return SystematicsConfig(enabled=True)
+
+    def _create(self, insts, cfg, shifts, columns, **kwargs):
+        return create_filters_and_weights_spec(
+            **insts,
+            filters_fn=_make_fn({"f1": "pt > 20", "f2": "n_bjets >= 1"}),
+            weights_fn=_make_fn({"w1": "puweight", "w2": "lumi"}),
+            systematics_cfg=cfg,
+            systematics=shifts,
+            shift_columns=columns,
+            **kwargs,
+        )
+
+    def test_shifted_specs_follow_nominal_with_rewritten_expressions(
+        self, insts, set_variations, cfg, shifts, columns
+    ):
+        specs = {
+            s.variation: s for s in self._create(insts, cfg, shifts, columns)
+        }
+        assert list(specs) == [
+            "nominal",
+            "jesUp",
+            "jesDown",
+            "puUp",
+            "puDown",
+        ]
+        assert [f.expression for f in specs["jesUp"].filters] == [
+            "pt__jes_stemUp > 20",
+            "n_bjets__jes_stemUp >= 1",
+        ]
+        assert [w.expression for w in specs["puDown"].weights] == [
+            "puweight__pu_stemDown",
+            "lumi",
+        ]
+
+    def test_weight_only_shift_shares_filter_specs_with_nominal(
+        self, insts, set_variations, cfg, shifts, columns
+    ):
+        specs = {
+            s.variation: s for s in self._create(insts, cfg, shifts, columns)
+        }
+        assert specs["puUp"].filters[0] is specs["nominal"].filters[0]
+        assert specs["puUp"].filters[1] is specs["nominal"].filters[1]
+        assert specs["puUp"].weights[1] is specs["nominal"].weights[1]
+        assert specs["puUp"].weights[0] is not specs["nominal"].weights[0]
+
+    def test_column_map_contains_only_used_pairs(
+        self, insts, set_variations, cfg, shifts, columns
+    ):
+        columns["jes_stemUp"] = frozenset({"pt", "unused"})
+        specs = {
+            s.variation: s for s in self._create(insts, cfg, shifts, columns)
+        }
+        assert specs["jesUp"].column_map == (("pt", "pt__jes_stemUp"),)
+        assert specs["nominal"].column_map == ()
+
+    def test_shift_that_changes_nothing_is_skipped(
+        self, insts, set_variations, cfg, shifts, columns
+    ):
+        columns["pu_stemUp"] = frozenset({"unrelated"})
+        variations = [
+            s.variation for s in self._create(insts, cfg, shifts, columns)
+        ]
+        assert "puUp" not in variations
+        assert "puDown" in variations
+
+    def test_shift_missing_in_files_is_skipped_and_reported(
+        self, insts, set_variations, cfg, shifts, columns
+    ):
+        missing = set()
+        variations = [
+            s.variation
+            for s in self._create(
+                insts, cfg, shifts, columns, missing_shifts=missing
+            )
+        ]
+        assert "goneUp" not in variations
+        assert missing == {"goneUp", "goneDown"}
+
+    def test_variable_expression_makes_shift_count(
+        self, insts, set_variations, cfg, shifts, columns
+    ):
+        columns["gone_stemUp"] = frozenset({"m_vis"})
+        with_variable = self._create(
+            insts, cfg, shifts, columns, variable_expressions=["m_vis"]
+        )
+        variations = [s.variation for s in with_variable]
+        assert "goneUp" in variations
+        assert "goneDown" not in variations
+
+    def test_composed_fake_factor_shift_applies_ff_variation_then_shift(
+        self, insts, set_variations, cfg, shifts, columns
+    ):
+        set_variations(make_variation("ff", suffix="ff"))
+        specs = {
+            s.variation: s for s in self._create(insts, cfg, shifts, columns)
+        }
+        composed = specs["ff-jesUp"]
+        assert [f.name for f in composed.filters] == ["f1_ff", "f2_ff"]
+        assert composed.filters[0].expression == "pt__jes_stemUp > 20"
+        assert composed.weights[0].expression == "(puweight)*ff"
+        assert composed.column_map == (
+            ("n_bjets", "n_bjets__jes_stemUp"),
+            ("pt", "pt__jes_stemUp"),
+        )
+
+    def test_disabled_systematics_give_specs_of_plain_production(
+        self, insts, set_variations, shifts, columns
+    ):
+        from xyh.config.systematics import SystematicsConfig
+
+        set_variations(make_variation("ff", suffix="ff"))
+        kwargs = {
+            "filters_fn": _make_fn({"f1": "pt > 20"}),
+            "weights_fn": _make_fn({"w1": "puweight"}),
+        }
+        plain = create_filters_and_weights_spec(**insts, **kwargs)
+        disabled = create_filters_and_weights_spec(
+            **insts,
+            **kwargs,
+            systematics_cfg=SystematicsConfig(enabled=False),
+            systematics=shifts,
+            shift_columns=columns,
+        )
+        assert [s.variation for s in disabled] == ["nominal", "ff"]
+        assert [s.digest for s in plain] == [s.digest for s in disabled]
+        assert all(s.column_map == () for s in disabled)
+
+
+def test_create_specs_enabled_without_systematics_fn_raises(monkeypatch):
+    from xyh.config.systematics import SystematicsConfig
+
+    monkeypatch.setattr(module, "load_fn", lambda path: None)
+    with pytest.raises(ValueError, match="systematics_fn"):
+        create_filters_and_weights_specs(
+            inventory_factory_fn_path="x",
+            inventory_factory_kwargs={},
+            filters_fn_path="f",
+            weights_fn_path="w",
+            campaigns=[],
+            channels=[],
+            categories=[],
+            systematics_cfg=SystematicsConfig(enabled=True),
+        )

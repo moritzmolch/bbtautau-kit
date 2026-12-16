@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -24,6 +25,11 @@ from xyh.core.specs.specs import (
 from xyh.core.specs.storage import SpecsStorage
 
 logger = logging.getLogger(__name__)
+
+
+# Variations whose contexts always get histograms of all variables. All other
+# variations (systematic shifts) can be restricted to a subset of variables.
+_UNRESTRICTED_VARIATIONS = ("nominal", "fake_factors")
 
 
 class _NodeRegistry:
@@ -399,6 +405,7 @@ def _build_context_nodes_for_histograms(
     spec_storage: SpecsStorage,
     variables: list[str] | None,
     registry: _NodeRegistry,
+    shifted_variables: Sequence[str] | None = None,
 ) -> list[Node]:
     """
     Build the histogram nodes for a context.
@@ -419,6 +426,11 @@ def _build_context_nodes_for_histograms(
     registry : _NodeRegistry
         The registry used to share identical nodes between contexts.
 
+    shifted_variables : Sequence[str] | None
+        If given, the variables of contexts of systematic shifts (all
+        variations except `nominal` and `fake_factors`) are restricted to
+        these. Default: `None`.
+
     Returns
     -------
     list[Node]
@@ -432,6 +444,13 @@ def _build_context_nodes_for_histograms(
     # Create the histogram nodes carrying the weight column
     if variables is None:
         variables = spec_storage.get_variables(chain.context)
+
+    # Restrict the variables of shifted contexts
+    if (
+        shifted_variables is not None
+        and chain.context.variation not in _UNRESTRICTED_VARIATIONS
+    ):
+        variables = [v for v in variables if v in shifted_variables]
     return [
         registry.node(
             "histogram",
@@ -512,6 +531,7 @@ def build_histograms_graph(
     variables: list[str] | None,
     spec_storage: SpecsStorage,
     output_dir: Path,
+    shifted_variables: Sequence[str] | None = None,
 ) -> list[DiGraph]:
     """
     Build a directed graph of nodes for histogram creation.
@@ -540,6 +560,11 @@ def build_histograms_graph(
     output_dir : Path
         The directory where the generated histograms will be saved.
 
+    shifted_variables : Sequence[str] | None
+        If given, histograms of systematic shifts (all variations except
+        `nominal` and `fake_factors`) are only created for these variables.
+        Default: `None`.
+
     Returns
     -------
     list[DiGraph]
@@ -563,6 +588,7 @@ def build_histograms_graph(
             spec_storage=spec_storage,
             variables=variables,
             registry=registry,
+            shifted_variables=shifted_variables,
         )
 
         # Add the leaf nodes to the overall list

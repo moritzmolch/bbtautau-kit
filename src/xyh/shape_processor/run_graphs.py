@@ -12,9 +12,11 @@ from typing import Any, cast
 from omegaconf import DictConfig, OmegaConf
 
 from xyh import ROOT_DIR
+from xyh.config.systematics import SystematicsConfig
 from xyh.core.binning import load_binning_overrides
 from xyh.core.cli import hydra_cli
 from xyh.core.config import load_inventory
+from xyh.core.config.util import gen_dataset_insts
 from xyh.core.graph.builder import (
     build_binning_graph,
     build_histograms_graph,
@@ -27,7 +29,11 @@ from xyh.core.specs.binning import create_binning_specs
 from xyh.core.specs.dataset import create_dataset_specs
 from xyh.core.specs.filters_and_weights import create_filters_and_weights_specs
 from xyh.core.specs.inputs import resolve_processes
-from xyh.core.specs.specs import Context
+from xyh.core.specs.shifts import (
+    query_shift_columns,
+    shift_columns_to_json,
+)
+from xyh.core.specs.specs import Context, FiltersAndWeights
 from xyh.core.specs.storage import SpecsStorage
 
 logger = logging.getLogger(__name__)
@@ -53,6 +59,138 @@ def main(cfg: DictConfig):
     if report is not None:
         dump_json(report, Path(cfg.get("profiling_report_file")))
         _log_report_summary(report)
+
+
+def _get_systematics_config(cfg: DictConfig, mode: str) -> SystematicsConfig:
+    """
+    Get the systematics settings, disabled for modes without shifts.
+
+    Only the histogram mode produces shifted contexts. Snapshots keep only the
+    nominal and fake factor contexts and the binning is derived from nominal
+    data.
+
+    Parameters
+    ----------
+    cfg : DictConfig
+        The composed hydra configuration.
+
+    mode : str
+        The graph processing mode.
+
+    Returns
+    -------
+    SystematicsConfig
+        The settings.
+    """
+
+    systematics_cfg = SystematicsConfig.from_cfg(cfg.get("systematics"))
+    if systematics_cfg.enabled and mode != "histogram":
+        logger.info(
+            f"Systematic variations are skipped in {mode} mode, only the "
+            "nominal and fake factor contexts are processed"
+        )
+        return replace(systematics_cfg, enabled=False)
+    return systematics_cfg
+
+
+def _get_data_dataset_names(cfg: DictConfig) -> set[str]:
+    """
+    Get the names of the data datasets of the inventory.
+
+    Parameters
+    ----------
+    cfg : DictConfig
+        The composed hydra configuration.
+
+    Returns
+    -------
+    set[str]
+        The names of the datasets that are data.
+    """
+
+    names = set()
+    for campaign, channel in itertools.product(
+        cfg["inventory"]["campaigns"],
+        cfg["inventory"]["channels"],
+    ):
+        inventory = load_inventory(
+            cfg["inventory"]["factory_fn"],
+            campaign,
+            channel,
+            **cfg["inventory"]["factory_fn_kwargs"],
+        )
+        names.update(d.name for d in gen_dataset_insts(inventory) if d.is_data)
+    return names
+
+
+def _warn_unshifted_variables(
+    specs: list[FiltersAndWeights],
+    specs_storage: SpecsStorage,
+    shifted_variables: list[str] | None,
+) -> None:
+    """
+    Warn about variables that are not shifted in contexts with shifted
+    selection.
+
+    The friends of the ntuples have no shifted branches yet, so a variable
+    from a friend (e.g. a classifier score) only sees the shift in the
+    selection and the weights. A warning is logged once for every pair of
+    variable and shift.
+
+    Parameters
+    ----------
+    specs : list[FiltersAndWeights]
+        The filters and weights specs of all contexts.
+
+    specs_storage : SpecsStorage
+        The storage of the specs.
+
+    shifted_variables : list[str] | None
+        The variables that are filled in shifted contexts, `None` for all.
+    """
+
+    nominal_filters = {
+        (s.campaign, s.channel, s.category, s.dataset, s.process): s.filters
+        for s in specs
+        if s.variation == "nominal"
+    }
+    warned: set[tuple[str, str]] = set()
+    for spec in specs:
+        if not spec.column_map:
+            continue
+        key = (spec.campaign, spec.channel, spec.category)
+        base = nominal_filters.get((*key, spec.dataset, spec.process))
+        if base is None or spec.filters == base:
+            continue
+
+        # The selection is shifted: find variables that are not
+        context = Context(
+            campaign=spec.campaign,
+            channel=spec.channel,
+            category=spec.category,
+            dataset=spec.dataset,
+            process=spec.process,
+            variation=spec.variation,
+        )
+        shift = spec.variation.removesuffix("Up").removesuffix("Down")
+        for variable in specs_storage.get_variables(context):
+            if shifted_variables is not None and variable not in (
+                shifted_variables
+            ):
+                continue
+            shifted = specs_storage.get_histogram_spec(context, variable)
+            nominal = specs_storage.get_histogram_spec(
+                replace(context, variation="nominal"), variable
+            )
+            if shifted.binning.expression != nominal.binning.expression:
+                continue
+            if (variable, shift) in warned:
+                continue
+            warned.add((variable, shift))
+            logger.warning(
+                f"Variable '{variable}' has no shifted columns, but the "
+                f"selection of the shift '{shift}' is shifted"
+            )
 
 
 def _peak_rss_mb() -> float:
@@ -142,6 +280,20 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
         binning_overrides=binning_overrides,
     )
 
+    # Query the shifted columns of the datasets, if systematics are produced.
+    # Data has no shifts.
+    systematics_cfg = _get_systematics_config(cfg, mode)
+    shift_columns = None
+    if systematics_cfg.enabled:
+        shift_columns = query_shift_columns(
+            dataset_specs,
+            skip_datasets=_get_data_dataset_names(cfg),
+        )
+        dump_json(
+            shift_columns_to_json(shift_columns),
+            Path(cfg["shift_columns_file"]),
+        )
+
     # Create the filter and weight specs
     filters_and_weights_specs = create_filters_and_weights_specs(
         inventory_factory_fn_path=cfg["inventory"]["factory_fn"],
@@ -151,6 +303,10 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
         categories=cfg["inventory"]["categories"],
         filters_fn_path=cfg["inventory"]["filters_fn"],
         weights_fn_path=cfg["inventory"]["weights_fn"],
+        systematics_cfg=systematics_cfg,
+        systematics_fn_path=cfg["inventory"].get("systematics_fn"),
+        shift_columns=shift_columns,
+        binning_specs=binning_specs,
     )
 
     # In binning mode, keep only the nominal data events: the equipopulated
@@ -227,8 +383,21 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
         for spec in filters_and_weights_specs
     ]
     if mode == "histogram":
+        shifted_variables = (
+            list(systematics_cfg.variables)
+            if systematics_cfg.variables is not None
+            else None
+        )
+        if systematics_cfg.enabled:
+            _warn_unshifted_variables(
+                filters_and_weights_specs, specs_storage, shifted_variables
+            )
         graphs = build_histograms_graph(
-            contexts, None, specs_storage, output_dir
+            contexts,
+            None,
+            specs_storage,
+            output_dir,
+            shifted_variables=shifted_variables,
         )
     elif mode == "snapshot":
         snapshot_columns = cfg["snapshots"].get("columns")
