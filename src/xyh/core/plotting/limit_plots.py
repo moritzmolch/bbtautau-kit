@@ -13,6 +13,7 @@ from matplotlib.colors import LogNorm
 
 mpl.style.use(mplhep.style.CMS)
 
+LUMI_RUN3 = 282.5
 
 run2_my150_y2b_h2tau_limits = [
     (280, 0.083398),
@@ -43,12 +44,12 @@ logging.basicConfig(level=logging.INFO)
 
 LIMIT_NAME = "statonly"
 CHANNEL = "all"
-DECAY_MODE = "y2b_h2tau"
+DECAY_MODE = "y2tau_h2b"
 LIMITS_FILE = Path(
-    "/work/mmolch/xyh-bbtautau-crown/bbtautau-kit/data/output/fit/shapes-2026-11-07/all_all/asimov_bkg/limits.csv"
+    "/work/mmolch/xyh-bbtautau-crown/bbtautau-kit/data/output/fit/shapes-2026-11-20/all_all/asimov_bkg/limits.csv"
 )
 OUTPUT_DIR = Path(
-    "/work/mmolch/xyh-bbtautau-crown/bbtautau-kit/data/output/fit/shapes-2026-11-07/all_all/asimov_bkg/plots"
+    "/work/mmolch/xyh-bbtautau-crown/bbtautau-kit/data/output/fit/shapes-2026-11-20/all_all/asimov_bkg/plots"
 )
 
 
@@ -194,14 +195,14 @@ def plot_limits_for_constant_my(
     if decay_mode == "y2b_h2tau" and m_y == 150:
         x, y = zip(*run2_my150_y2b_h2tau_limits, strict=True)
         x, y = np.array(x), np.array(y)
-        y = np.sqrt(138 / (109.8 + 110.4)) * y
+        y = np.sqrt(138 / LUMI_RUN3) * y
         ax.plot(
             x,
             y,
             color="#bd1f01",
             linestyle="dashed",
             linewidth=2,
-            label=f"HIG-20-014 (13 TeV, scaled to {109.8 + 110.4} $fb^{{-1}}$)",
+            label=f"HIG-20-014 (13 TeV, scaled to {LUMI_RUN3} $fb^{{-1}}$)",
             zorder=20,
         )
 
@@ -224,7 +225,7 @@ def plot_limits_for_constant_my(
         y_label[decay_mode]
         + r", $m_{\text{Y}}$ = "
         + str(m_y)
-        + f" GeV, {109.8 + 110.4} $fb^{{-1}}$"
+        + f" GeV, {LUMI_RUN3} $fb^{{-1}}$"
     )
 
     return fig, ax
@@ -315,7 +316,7 @@ def plot_limits(
     ax.set_ylim(*y_range)
 
     # Set axis title
-    ax.set_title(y_label[decay_mode] + f", {109.8 + 110.4} $fb^{{-1}}$")
+    ax.set_title(y_label[decay_mode] + f", {LUMI_RUN3} $fb^{{-1}}$")
 
     return fig, ax
 
