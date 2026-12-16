@@ -189,6 +189,24 @@ class TestLoadAll:
         )
         assert [w.campaign for w in result] == ["c2"]
 
+    def test_load_all_variation_patterns_select_matching_variations(
+        self, tmp_path, write_root_file
+    ):
+        keys = [
+            f"c/ch/cat/proc/ds/pt__{v}"
+            for v in ("nominal", "fake_factors", "fake_factors-SUp", "SUp")
+        ]
+        write_root_file(tmp_path / "h.root", dict.fromkeys(keys, (1.0,)))
+        result = util.load_all(
+            tmp_path,
+            variation_patterns=["fake_factors", "fake_factors-*"],
+            histogram_keys={"h.root": keys},
+        )
+        assert sorted(w.variation for w in result) == [
+            "fake_factors",
+            "fake_factors-SUp",
+        ]
+
     def test_load_all_empty_keys_file_returns_empty_list(
         self, tmp_path, keys_file
     ):

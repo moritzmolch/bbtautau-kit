@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Collection, Generator
 from dataclasses import dataclass, replace
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import ROOT
@@ -24,9 +25,16 @@ class TH1Wrapper:
 
 
 def _key_selected(
-    hist_key: str, selection: dict[str, Collection[str] | None]
+    hist_key: str,
+    selection: dict[str, Collection[str] | None],
+    variation_patterns: Collection[str] | None = None,
 ) -> bool:
-    """Whether a histogram key passes the (AND-combined) selection."""
+    """
+    Whether a histogram key passes the (AND-combined) selection.
+
+    `variation_patterns` are `fnmatch` patterns of which one must match the
+    variation.
+    """
     parts = hist_key.split("/")
     if len(parts) != 6 or "__" not in parts[-1]:
         return True  # Malformed, let `load_all` raise
@@ -37,6 +45,10 @@ def _key_selected(
         "variable": variable,
         "variation": variation,
     }
+    if variation_patterns is not None and not any(
+        fnmatchcase(variation, p) for p in variation_patterns
+    ):
+        return False
     return all(
         allowed is None or values[name] in allowed
         for name, allowed in selection.items()
@@ -50,6 +62,7 @@ def load_all(
     variables: Collection[str] | None = None,
     variations: Collection[str] | None = None,
     histogram_keys: dict[str, list[str]] | None = None,
+    variation_patterns: Collection[str] | None = None,
 ) -> list[TH1Wrapper]:
     """
     Load all histograms from graph output files of a production campaign.
@@ -75,6 +88,12 @@ def load_all(
         stored in `histogram_keys.json.gz`. If given, it is used instead of
         reading the file, which avoids parsing it again when `load_all` is
         called repeatedly.
+
+    variation_patterns : Collection[str] | None, optional
+        `fnmatch` patterns of the variations to read, e.g.
+        `["fake_factors", "fake_factors-*"]`. A histogram is read if its
+        variation matches one of the patterns and passes the other
+        selections.
 
     Returns
     -------
@@ -109,7 +128,11 @@ def load_all(
         output_file_path = histograms_dir / output_file
 
         # Select the keys to read before touching the file
-        hist_keys = [k for k in hist_keys if _key_selected(k, selection)]
+        hist_keys = [
+            k
+            for k in hist_keys
+            if _key_selected(k, selection, variation_patterns)
+        ]
         if not hist_keys:
             continue
 
