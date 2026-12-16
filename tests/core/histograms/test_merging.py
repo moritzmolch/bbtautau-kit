@@ -1,5 +1,6 @@
 """Unit tests for the merging of the per-dataset histograms."""
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +9,7 @@ from order import Channel
 
 from xyh.core.histograms import merging
 from xyh.core.histograms.merging import merge_histograms
-from xyh.core.io import dump_json
+from xyh.core.io import dump_json, load_json
 
 
 @pytest.fixture(autouse=True)
@@ -151,6 +152,30 @@ def _run(tmp_path, **overrides):
     return kwargs["output_file"]
 
 
+def _run_pair_in_process(tmp_path, monkeypatch, **overrides):
+    """Call `_process_pair` directly, so that mocks see the calls."""
+    monkeypatch.setattr(
+        merging,
+        "_histogram_keys",
+        load_json(tmp_path / "histogram_keys.json.gz"),
+    )
+    output_file = tmp_path / "merged.root"
+    ROOT.TFile.Open(str(output_file), "RECREATE").Close()
+    kwargs = {
+        "inventory_factory_fn_path": "pkg:fn",
+        "inventory_factory_kwargs": {"opt": 1},
+        "campaign": "c",
+        "channel": "tt",
+        "categories": ["cat"],
+        "variables": ["pt"],
+        "variable_names": ["pt"],
+        "histograms_dir": tmp_path,
+        "output_file": output_file,
+    }
+    kwargs.update(overrides)
+    return merging._process_pair(**kwargs), output_file
+
+
 class TestMergeHistograms:
     def test_datasets_summed_per_process(self, tmp_path, setup):
         setup.inventories["tt"] = _inventory("tt")
@@ -167,12 +192,15 @@ class TestMergeHistograms:
             )
         }
 
-    def test_inventory_loaded_with_path_and_kwargs(self, tmp_path, setup):
+    def test_inventory_loaded_with_path_and_kwargs(
+        self, tmp_path, setup, monkeypatch
+    ):
         setup.inventories["tt"] = _inventory("tt")
         _write_inputs(
             tmp_path, {_key("proc", "ds1"): [1], _key("proc", "ds2"): [1]}
         )
-        _run(tmp_path)
+        n_written, _ = _run_pair_in_process(tmp_path, monkeypatch)
+        assert n_written == 1
         assert setup.loads == [("pkg:fn", "c", "tt", {"opt": 1})]
 
     def test_variations_are_merged_and_skipped_ones_omitted(
@@ -282,7 +310,7 @@ class TestMergeHistograms:
     def test_missing_input_histogram_raises_value_error(self, tmp_path, setup):
         setup.inventories["tt"] = _inventory("tt")
         _write_inputs(tmp_path, {_key("proc", "ds1"): [1]})  # ds2 missing
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError, match="ValueError"):
             _run(tmp_path)
 
     def test_missing_variation_input_raises_value_error(
@@ -295,7 +323,7 @@ class TestMergeHistograms:
         _write_inputs(
             tmp_path, {_key("proc", "ds1"): [1], _key("proc", "ds2"): [1]}
         )
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError, match="ValueError"):
             _run(tmp_path)
 
     def test_invalid_variable_argument_raises(self, tmp_path, setup):
@@ -367,12 +395,12 @@ class TestMergeHistogramsSkippedProcesses:
             tmp_path,
             {_key("proc", "ds1"): [1.0], _key("proc", "ds2"): [2.0]},
         )
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError, match="ValueError"):
             _run(tmp_path)
 
 
 class TestMergeHistogramsPerPair:
-    def test_load_all_called_once_per_pair_with_keys_loaded_once(
+    def test_each_pair_processed_in_own_child_with_keys_loaded_once(
         self, tmp_path, setup, monkeypatch
     ):
         setup.inventories["tt"] = _inventory("tt")
@@ -383,11 +411,16 @@ class TestMergeHistogramsPerPair:
                 contents[_key("proc", ds, channel=channel)] = [1.0]
         _write_inputs(tmp_path, contents)
 
-        calls = []
+        # The calls happen in the children, so they are recorded in a file
+        calls_file = tmp_path / "calls.txt"
         real_load_all = merging.load_all
 
         def spy_load_all(*args, **kwargs):
-            calls.append(kwargs)
+            with open(calls_file, "a") as f:
+                f.write(
+                    f"{os.getpid()} {kwargs['campaigns']} "
+                    + f"{kwargs['channels']} {kwargs['variables']}\n"
+                )
             return real_load_all(*args, **kwargs)
 
         json_loads = []
@@ -401,21 +434,64 @@ class TestMergeHistogramsPerPair:
         monkeypatch.setattr(merging, "load_json", spy_load_json)
         out = _read(_run(tmp_path, channels=["tt", "et"]))
 
-        assert [(c["campaigns"], c["channels"]) for c in calls] == [
-            (["c"], ["tt"]),
-            (["c"], ["et"]),
+        lines = calls_file.read_text().splitlines()
+        pids = [line.split(" ", 1)[0] for line in lines]
+        assert [line.split(" ", 1)[1] for line in lines] == [
+            "['c'] ['tt'] ['pt']",
+            "['c'] ['et'] ['pt']",
         ]
-        assert all(c["variables"] == ["pt"] for c in calls)
+        assert len(set(pids)) == 2
+        assert str(os.getpid()) not in pids
         assert len(json_loads) == 1
+        assert merging._histogram_keys is None
         assert sorted(out) == [
             "c/et/cat/proc/pt__nominal",
             "c/tt/cat/proc/pt__nominal",
         ]
 
+    def test_pairs_are_appended_to_the_output_file(self, tmp_path, setup):
+        setup.inventories["tt"] = _inventory("tt")
+        setup.inventories["et"] = _inventory("et")
+        contents = {}
+        for channel in ("tt", "et"):
+            for ds in ("ds1", "ds2"):
+                contents[_key("proc", ds, channel=channel)] = [1.0]
+        _write_inputs(tmp_path, contents)
+        out = _read(_run(tmp_path, channels=["tt", "et"]))
+        assert len(out) == 2
+
+    def test_failing_pair_raises_runtime_error_and_resets_keys(
+        self, tmp_path, setup
+    ):
+        setup.inventories["tt"] = _inventory("tt")
+        setup.inventories["et"] = _inventory("et")
+        # Only the first pair has its inputs, the second one fails
+        _write_inputs(
+            tmp_path,
+            {_key("proc", "ds1"): [1.0], _key("proc", "ds2"): [1.0]},
+        )
+        with pytest.raises(RuntimeError, match="channel et"):
+            _run(tmp_path, channels=["tt", "et"])
+        assert merging._histogram_keys is None
+        assert list(_read(tmp_path / "merged.root")) == [
+            "c/tt/cat/proc/pt__nominal"
+        ]
+
+    def test_process_pair_returns_number_of_written_histograms(
+        self, tmp_path, setup, monkeypatch
+    ):
+        setup.inventories["tt"] = _inventory("tt")
+        _write_inputs(
+            tmp_path, {_key("proc", "ds1"): [1], _key("proc", "ds2"): [2]}
+        )
+        n_written, output_file = _run_pair_in_process(tmp_path, monkeypatch)
+        assert n_written == 1
+        assert _read(output_file)["c/tt/cat/proc/pt__nominal"][2] == [3]
+
     def test_missing_histogram_error_names_context(self, tmp_path, setup):
         setup.inventories["tt"] = _inventory("tt")
         _write_inputs(tmp_path, {_key("proc", "ds1"): [1]})  # ds2 missing
-        with pytest.raises(ValueError, match="dataset ds2") as exc_info:
+        with pytest.raises(RuntimeError, match="dataset ds2") as exc_info:
             _run(tmp_path)
         message = str(exc_info.value)
         for part in (
@@ -453,5 +529,5 @@ class TestMergeHistogramsPerPair:
                         1.0
                     ]
         _write_inputs(tmp_path, contents)
-        _run(tmp_path, categories=["a", "b"])
+        _run_pair_in_process(tmp_path, monkeypatch, categories=["a", "b"])
         assert calls == {"process": 1, "dataset": 1}

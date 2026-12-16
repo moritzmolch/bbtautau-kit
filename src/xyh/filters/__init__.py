@@ -64,6 +64,20 @@ def default_filters(self) -> OrderedDict[str, str]:
             f"max_score_index_m_x_{m_x}_m_y_{m_y}_{y_decay_mode}_{h_decay_mode} == {output_class_index}"
         )
 
+        # Require a minimum score of the predicted output class
+        if self.category_inst.has_aux("min_max_score"):
+            min_max_score = self.category_inst.x.min_max_score
+            selections[f"clf_{output_class}_max_score"] = (
+                f"max_score_m_x_{m_x}_m_y_{m_y}_{y_decay_mode}_{h_decay_mode}"
+                f" > {min_max_score}"
+            )
+
+        # Require a minimum number of medium b-tagged jets, equivalent to
+        # bpair_btag_value_2 passing the medium working point for >= 2
+        if self.category_inst.has_aux("min_n_bjets"):
+            min_n_bjets = self.category_inst.x.min_n_bjets
+            selections["clf_min_n_bjets"] = f"(n_bjets >= {min_n_bjets})"
+
     return selections
 
 
