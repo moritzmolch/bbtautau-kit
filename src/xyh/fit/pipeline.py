@@ -266,7 +266,7 @@ def run_fit(
     # Stage 2: Fits with FitDiagnostics
     if first.stop_after in ["fit", "limits"]:
         ready = [t for t in tasks if t.point not in failed]
-        outcomes = run_in_parallel(_fit_point_safe, tasks, num_workers)
+        outcomes = run_in_parallel(_fit_point_safe, ready, num_workers)
         failed.update({p: e for p, e in outcomes if e is not None})
 
     # Stage 3: limits of all points with a workspace
