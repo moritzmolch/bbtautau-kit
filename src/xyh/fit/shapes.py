@@ -7,13 +7,14 @@ ROOT.
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
 from xyh.fit.mass_points import SIGNAL_PREFIX, MassPoint
 from xyh.fit.scope import FitBin, FitScope
+from xyh.fit.systematics import FitSystematics
 
 logger = logging.getLogger(__name__)
 
@@ -37,13 +38,29 @@ class Shape:
         return float(np.sum(self.values))
 
 
+# Up and down shape of one systematic
+ShapePair = tuple[Shape, Shape]
+
+# Process name -> systematic name -> (up, down)
+ProcessSystematics = Mapping[str, Mapping[str, ShapePair]]
+
+
 @dataclass(eq=False)
 class BinShapes:
-    """The shapes of one Combine bin."""
+    """The shapes of one Combine bin.
+
+    The systematic shapes are stored per process (and for the signal under
+    its process name) and systematic name. Processes without an entry for a
+    systematic are not affected by it.
+    """
 
     signal: Shape | None
     backgrounds: dict[str, Shape]
     data_obs: Shape
+    signal_systematics: dict[str, ShapePair] = field(default_factory=dict)
+    background_systematics: dict[str, dict[str, ShapePair]] = field(
+        default_factory=dict
+    )
 
 
 def is_signal_process(name: str) -> bool:
@@ -153,6 +170,7 @@ def build_bin_shapes(
     exclude: Sequence[str] = (),
     rebin: int | None = None,
     min_real_events: float | None = None,
+    systematics: ProcessSystematics | None = None,
 ) -> BinShapes:
     """Assemble signal, backgrounds and data_obs of one bin.
 
@@ -165,6 +183,11 @@ def build_bin_shapes(
     adjacent bins are then merged (see `min_events_groups`) such that the
     total background has at least that many real events per bin. The same
     binning is applied to all histograms of the bin.
+
+    The up and down shapes in `systematics` (process -> systematic -> pair)
+    are clipped, rebinned and grouped exactly like the nominal shapes. The
+    grouping is derived from the nominal total background only. Entries of
+    processes that are not used are dropped.
 
     Raises
     ------
@@ -185,6 +208,20 @@ def build_bin_shapes(
     def usable(shape: Shape) -> bool:
         return bool(np.isfinite(shape.integral) and shape.integral > 0.0)
 
+    systematics = systematics or {}
+
+    def prepare_pairs(name: str) -> dict[str, ShapePair]:
+        return {
+            syst: (prepare(up), prepare(down))
+            for syst, (up, down) in systematics.get(name, {}).items()
+        }
+
+    def merge_pairs(pairs: dict[str, ShapePair], groups) -> dict:
+        return {
+            syst: (merge(up, groups), merge(down, groups))
+            for syst, (up, down) in pairs.items()
+        }
+
     if point.signal_process not in processes:
         raise ValueError(f"Signal process {point.signal_process} not found")
 
@@ -203,6 +240,10 @@ def build_bin_shapes(
     signal = prepare(processes[point.signal_process])
     if not usable(signal):
         signal = None
+    background_systematics = {n: prepare_pairs(n) for n in backgrounds}
+    signal_systematics = (
+        prepare_pairs(point.signal_process) if signal is not None else {}
+    )
 
     observed = None
     if data_mode == "observed":
@@ -228,8 +269,12 @@ def build_bin_shapes(
             f"(min {min_real_events} real events)"
         )
         backgrounds = {n: merge(b, groups) for n, b in backgrounds.items()}
+        background_systematics = {
+            n: merge_pairs(p, groups) for n, p in background_systematics.items()
+        }
         if signal is not None:
             signal = merge(signal, groups)
+            signal_systematics = merge_pairs(signal_systematics, groups)
         if observed is not None:
             observed = merge(observed, groups)
 
@@ -246,7 +291,13 @@ def build_bin_shapes(
         total = add_shapes(parts)
         data_obs = Shape(total.edges, total.values, total.values.copy())
 
-    return BinShapes(signal, backgrounds, data_obs)
+    return BinShapes(
+        signal,
+        backgrounds,
+        data_obs,
+        signal_systematics,
+        {n: p for n, p in background_systematics.items() if p},
+    )
 
 
 # ROOT I/O
@@ -295,6 +346,53 @@ def read_bin_processes(
     }
 
 
+def read_bin_systematics(
+    root_file,
+    campaign: str,
+    channel: str,
+    category: str,
+    variable: str,
+    systematics: Sequence[str],
+) -> dict[str, dict[str, ShapePair]]:
+    """Read the up and down shapes of the shape systematics of a category.
+
+    Processes for which a systematic is not available (it does not apply to
+    them) get no entry for it.
+
+    Returns
+    -------
+    dict[str, dict[str, tuple[Shape, Shape]]]
+        Process -> systematic -> ``(up, down)``. Processes without any
+        shape systematic are missing.
+
+    Raises
+    ------
+    ValueError
+        If only the up or only the down histogram of a systematic exists.
+    """
+    base = f"{campaign}/{channel}/{category}"
+    result: dict[str, dict[str, ShapePair]] = {}
+    for process in list_keys(root_file, base):
+        keys = set(list_keys(root_file, f"{base}/{process}"))
+        pairs = {}
+        for syst in systematics:
+            up_key = f"{variable}__{syst}Up"
+            down_key = f"{variable}__{syst}Down"
+            if (up_key in keys) != (down_key in keys):
+                raise ValueError(
+                    f"Systematic {syst} of {base}/{process} has only the "
+                    f"{'up' if up_key in keys else 'down'} variation"
+                )
+            if up_key in keys:
+                pairs[syst] = (
+                    read_shape(root_file, f"{base}/{process}/{up_key}"),
+                    read_shape(root_file, f"{base}/{process}/{down_key}"),
+                )
+        if pairs:
+            result[process] = pairs
+    return result
+
+
 def list_categories(root_file, campaign: str, channel: str) -> list[str]:
     """Names of the categories of a campaign and channel."""
     return list_keys(root_file, f"{campaign}/{channel}")
@@ -309,8 +407,12 @@ def build_point_shapes(
     exclude: Sequence[str] = (),
     rebin: int | None = None,
     min_real_events: float | None = None,
+    systematics: FitSystematics | None = None,
 ) -> dict[FitBin, BinShapes]:
     """Read the shapes of all bins of `scope` for one mass point.
+
+    The shape systematics of `systematics` are read for each campaign and
+    channel (none if `None`).
 
     Raises
     ------
@@ -334,6 +436,23 @@ def build_point_shapes(
                 fit_bin.category(point),
                 variable,
             )
+            syst_names = (
+                systematics.shape_names(fit_bin.campaign, fit_bin.channel)
+                if systematics is not None
+                else ()
+            )
+            process_systematics = (
+                read_bin_systematics(
+                    root_file,
+                    fit_bin.campaign,
+                    fit_bin.channel,
+                    fit_bin.category(point),
+                    variable,
+                    syst_names,
+                )
+                if syst_names
+                else None
+            )
             try:
                 result[fit_bin] = build_bin_shapes(
                     processes,
@@ -342,6 +461,7 @@ def build_point_shapes(
                     exclude,
                     rebin,
                     min_real_events,
+                    process_systematics,
                 )
             except ValueError as err:
                 logger.warning(f"Skip bin {fit_bin.name}: {err}")
@@ -359,6 +479,8 @@ def write_shapes_file(
 
     The signal is stored under `signal_name`, i.e. the process name of the
     mass point in the merged file (``xyh_<ydm>_<hdm>_mx<m_x>_my<m_y>``).
+    The systematic shapes are stored as ``{process}_{syst}Up`` and
+    ``{process}_{syst}Down``, the pattern used by the datacard.
     """
     import ROOT
 
@@ -372,6 +494,14 @@ def write_shapes_file(
             if shapes.signal is not None:
                 named[signal_name] = shapes.signal
             named[DATA_OBS_NAME] = shapes.data_obs
+            systematics = {
+                **shapes.background_systematics,
+                signal_name: shapes.signal_systematics,
+            }
+            for process, pairs in systematics.items():
+                for syst, (up, down) in pairs.items():
+                    named[f"{process}_{syst}Up"] = up
+                    named[f"{process}_{syst}Down"] = down
             for name, shape in named.items():
                 hist = ROOT.TH1D(
                     name, name, len(shape.values), shape.edges.astype("d")

@@ -18,6 +18,7 @@ from xyh.fit.mass_points import discover_mass_points, select_mass_points
 from xyh.fit.pipeline import PointTask, point_dir, run_fit
 from xyh.fit.scope import resolve_scope
 from xyh.fit.shapes import DATA_MODES, list_categories
+from xyh.fit.systematics import load_fit_systematics
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ def build_tasks(cfg: DictConfig) -> list[PointTask]:
         list(cfg["inventory"]["campaigns"]),
         list(cfg["inventory"]["channels"]),
     )
+    systematics = load_fit_systematics(cfg, scope)
     merged_file = _resolve_path(cfg["merged_histograms_file"])
     fit_dir = _resolve_path(cfg["fit_dir"])
 
@@ -82,6 +84,7 @@ def build_tasks(cfg: DictConfig) -> list[PointTask]:
             exclude=tuple(as_list(fit.get("exclude_processes")) or ()),
             stop_after=fit["stop_after"],
             overwrite=fit.get("overwrite", False),
+            systematics=systematics,
         )
         for point in points
     ]

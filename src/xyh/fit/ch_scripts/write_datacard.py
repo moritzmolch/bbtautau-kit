@@ -34,10 +34,17 @@ def main(spec_file: str) -> None:
                 mass, analysis, era, channel, b["signals"], cats, True
             )
 
-    # Systematics from the spec (reserved, none so far)
+    # Systematics from the spec. Entries restrict the bins they act on, a
+    # two-element value is asymmetric, (down, up)
     for syst in spec.get("systematics", []):
-        cb.cp().process(syst["processes"]).AddSyst(
-            cb, syst["name"], syst["type"], ch.SystMap()(syst["value"])
+        selection = cb.cp()
+        if "bins" in syst:
+            selection = selection.bin(syst["bins"])
+        value = syst["value"]
+        if isinstance(value, list):
+            value = tuple(value)
+        selection.process(syst["processes"]).AddSyst(
+            cb, syst["name"], syst["type"], ch.SystMap()(value)
         )
 
     cb.cp().ExtractShapes(
