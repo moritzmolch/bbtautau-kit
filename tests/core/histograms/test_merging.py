@@ -7,6 +7,8 @@ import pytest
 import ROOT
 from order import Channel
 
+from xyh.config.systematics import NtupleShift, SystematicsConfig
+from xyh.core import systematics
 from xyh.core.histograms import merging
 from xyh.core.histograms.merging import merge_histograms
 from xyh.core.io import dump_json, load_json
@@ -24,7 +26,12 @@ def restore_th1_directory_status():
 def make_variation(name, skip_processes=()):
     class Variation:
         def __init__(
-            self, campaign_inst, channel_inst, category_inst, process_inst
+            self,
+            campaign_inst,
+            channel_inst,
+            category_inst,
+            process_inst,
+            dataset_inst=None,
         ):
             self.process_inst = process_inst
 
@@ -83,7 +90,7 @@ def setup(monkeypatch, datasets):
             SimpleNamespace(name=d) for d in datasets[process.name]
         ],
     )
-    monkeypatch.setattr(merging, "default_variations", [])
+    monkeypatch.setattr(systematics, "default_variations", [])
     return state
 
 
@@ -208,7 +215,7 @@ class TestMergeHistograms:
     ):
         setup.inventories["tt"] = _inventory("tt", processes=("proc", "other"))
         monkeypatch.setattr(
-            merging,
+            systematics,
             "default_variations",
             [
                 make_variation("up"),
@@ -318,7 +325,7 @@ class TestMergeHistograms:
     ):
         setup.inventories["tt"] = _inventory("tt")
         monkeypatch.setattr(
-            merging, "default_variations", [make_variation("up")]
+            systematics, "default_variations", [make_variation("up")]
         )
         _write_inputs(
             tmp_path, {_key("proc", "ds1"): [1], _key("proc", "ds2"): [1]}
@@ -365,7 +372,7 @@ class TestMergeHistogramsSkippedProcesses:
             categories_aux={"cat": {"skip_process_inst": self._skip_other}},
         )
         monkeypatch.setattr(
-            merging, "default_variations", [make_variation("up")]
+            systematics, "default_variations", [make_variation("up")]
         )
         _write_inputs(
             tmp_path,
@@ -519,7 +526,7 @@ class TestMergeHistogramsPerPair:
         monkeypatch.setattr(merging, "gen_process_insts", gen_processes)
         monkeypatch.setattr(merging, "gen_dataset_insts", gen_datasets)
         monkeypatch.setattr(
-            merging, "default_variations", [make_variation("up")]
+            systematics, "default_variations", [make_variation("up")]
         )
         contents = {}
         for category in ("a", "b"):
@@ -531,3 +538,179 @@ class TestMergeHistogramsPerPair:
         _write_inputs(tmp_path, contents)
         _run_pair_in_process(tmp_path, monkeypatch, categories=["a", "b"])
         assert calls == {"process": 1, "dataset": 1}
+
+
+class TestMergeHistogramsSystematics:
+    """Shifted variations are merged with a fallback to the nominal ones."""
+
+    @staticmethod
+    def _enable(setup, monkeypatch, shifts=("S",), **cfg):
+        monkeypatch.setattr(
+            merging,
+            "load_fn",
+            lambda path: (
+                lambda campaign, channel: [
+                    NtupleShift(name=s, shift=s) for s in shifts
+                ]
+            ),
+        )
+        return {
+            "systematics_cfg": SystematicsConfig(enabled=True, **cfg),
+            "systematics_fn_path": "pkg:systematics",
+        }
+
+    def test_missing_shifted_dataset_histogram_falls_back_to_nominal(
+        self, tmp_path, setup, monkeypatch
+    ):
+        setup.inventories["tt"] = _inventory("tt")
+        kwargs = self._enable(setup, monkeypatch)
+        _write_inputs(
+            tmp_path,
+            {
+                _key("proc", "ds1"): [1.0],
+                _key("proc", "ds2"): [10.0],
+                _key("proc", "ds1", variation="SUp"): [5.0],
+                # ds2 has no SUp and no SDown, ds1 has no SDown
+            },
+        )
+        out = _read(_run(tmp_path, **kwargs))
+        assert sorted(out) == [
+            "c/tt/cat/proc/pt__SDown",
+            "c/tt/cat/proc/pt__SUp",
+            "c/tt/cat/proc/pt__nominal",
+        ]
+        assert out["c/tt/cat/proc/pt__SUp"][2] == [15.0]
+        assert out["c/tt/cat/proc/pt__SDown"][2] == [11.0]
+
+    def test_missing_nominal_with_shift_still_raises(
+        self, tmp_path, setup, monkeypatch
+    ):
+        setup.inventories["tt"] = _inventory("tt")
+        kwargs = self._enable(setup, monkeypatch)
+        _write_inputs(
+            tmp_path,
+            {
+                _key("proc", "ds1"): [1.0],
+                _key("proc", "ds1", variation="SUp"): [1.0],
+                _key("proc", "ds2", variation="SUp"): [1.0],
+            },
+        )
+        with pytest.raises(RuntimeError, match="ValueError"):
+            _run(tmp_path, **kwargs)
+
+    def test_fake_factor_shifts_are_not_written_but_fake_factors_are(
+        self, tmp_path, setup, monkeypatch
+    ):
+        setup.inventories["tt"] = _inventory("tt")
+        monkeypatch.setattr(
+            systematics, "default_variations", [make_variation("fake_factors")]
+        )
+        kwargs = self._enable(setup, monkeypatch, shifts=("S",))
+        contents = {}
+        for ds in ("ds1", "ds2"):
+            for variation in (
+                "nominal",
+                "fake_factors",
+                "SUp",
+                "SDown",
+                "fake_factors-SUp",
+                "fake_factors-SDown",
+            ):
+                contents[_key("proc", ds, variation=variation)] = [1.0]
+        _write_inputs(tmp_path, contents)
+        out = _read(_run(tmp_path, **kwargs))
+        assert sorted(out) == [
+            "c/tt/cat/proc/pt__SDown",
+            "c/tt/cat/proc/pt__SUp",
+            "c/tt/cat/proc/pt__fake_factors",
+            "c/tt/cat/proc/pt__nominal",
+        ]
+
+    @pytest.mark.parametrize("enabled", [False, None])
+    def test_disabled_systematics_leave_output_unchanged(
+        self, tmp_path, setup, monkeypatch, enabled
+    ):
+        setup.inventories["tt"] = _inventory("tt")
+        kwargs = self._enable(setup, monkeypatch)
+        if enabled is None:
+            kwargs = {}
+        else:
+            kwargs["systematics_cfg"] = SystematicsConfig(enabled=False)
+        contents = {}
+        for ds in ("ds1", "ds2"):
+            for variation in ("nominal", "SUp", "SDown"):
+                contents[_key("proc", ds, variation=variation)] = [1.0]
+        _write_inputs(tmp_path, contents)
+        out = _read(_run(tmp_path, **kwargs))
+        assert list(out) == ["c/tt/cat/proc/pt__nominal"]
+
+    def test_shifts_only_merged_for_configured_variables(
+        self, tmp_path, setup, monkeypatch
+    ):
+        setup.inventories["tt"] = _inventory("tt")
+        kwargs = self._enable(setup, monkeypatch, variables=("mass",))
+        contents = {}
+        for variable in ("pt", "mass"):
+            for ds in ("ds1", "ds2"):
+                contents[_key("proc", ds, variable)] = [1.0]
+        _write_inputs(tmp_path, contents)
+        out = _read(_run(tmp_path, variables=["pt", "mass"], **kwargs))
+        # `pt` has no shifted histograms and gets no nominal replacement
+        assert sorted(out) == [
+            "c/tt/cat/proc/mass__SDown",
+            "c/tt/cat/proc/mass__SUp",
+            "c/tt/cat/proc/mass__nominal",
+            "c/tt/cat/proc/pt__nominal",
+        ]
+
+    def test_jetfakes_shifts_taken_from_jetfakes_histograms(
+        self, tmp_path, setup, monkeypatch, datasets
+    ):
+        setup.inventories["tt"] = _inventory("tt", processes=("jetfakes",))
+        datasets.clear()
+        kwargs = self._enable(setup, monkeypatch)
+        _write_inputs(
+            tmp_path,
+            {
+                _key("jetfakes", "jetfakes"): [4.0],
+                _key("jetfakes", "jetfakes", variation="SUp"): [6.0],
+                _key("jetfakes", "jetfakes", variation="SDown"): [3.0],
+            },
+        )
+        out = _read(_run(tmp_path, **kwargs))
+        assert out["c/tt/cat/jetfakes/pt__SUp"][2] == [6.0]
+        assert out["c/tt/cat/jetfakes/pt__SDown"][2] == [3.0]
+
+    def test_jetfakes_without_shifted_histogram_use_nominal_and_warn_once(
+        self, tmp_path, setup, monkeypatch, datasets, caplog
+    ):
+        setup.inventories["tt"] = _inventory("tt", processes=("jetfakes",))
+        datasets.clear()
+        kwargs = self._enable(setup, monkeypatch)
+        _write_inputs(
+            tmp_path,
+            {
+                _key("jetfakes", "jetfakes"): [4.0],
+                _key("jetfakes", "jetfakes", variable="mass"): [7.0],
+            },
+        )
+        with caplog.at_level("WARNING", logger=merging.logger.name):
+            _, output_file = _run_pair_in_process(
+                tmp_path,
+                monkeypatch,
+                variables=["pt", "mass"],
+                variable_names=["pt", "mass"],
+                **kwargs,
+            )
+        out = _read(output_file)
+        assert out["c/tt/cat/jetfakes/pt__SUp"][2] == [4.0]
+        assert out["c/tt/cat/jetfakes/mass__SDown"][2] == [7.0]
+        warnings = [r.getMessage() for r in caplog.records]
+        assert len([w for w in warnings if "shift SUp" in w]) == 1
+        assert len([w for w in warnings if "shift SDown" in w]) == 1
+
+    def test_enabled_without_systematics_fn_raises(self, tmp_path, setup):
+        setup.inventories["tt"] = _inventory("tt")
+        _write_inputs(tmp_path, {_key("proc", "ds1"): [1.0]})
+        with pytest.raises(ValueError, match="systematics_fn"):
+            _run(tmp_path, systematics_cfg=SystematicsConfig(enabled=True))

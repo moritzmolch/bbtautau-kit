@@ -8,7 +8,8 @@ from typing import Any
 
 import ROOT
 
-from xyh.core.config import load_inventory
+from xyh.config.systematics import SystematicsConfig
+from xyh.core.config import load_fn, load_inventory
 from xyh.core.config.util import (
     gen_category_insts,
     gen_dataset_insts,
@@ -22,15 +23,28 @@ from xyh.core.histograms.util import (
 )
 from xyh.core.io import load_json
 from xyh.core.specs.binning import _parse_variable_name
-
-# TODO make this more generic
-from xyh.variations import default_variations
+from xyh.core.systematics import ShiftVariation, gen_variations
 
 # Set up logging
 logger = logging.getLogger(__name__)
 
 # Histogram keys shared with the child processes, set by `merge_histograms`
 _histogram_keys: dict[str, list[str]] | None = None
+
+
+def _find_input_histogram(
+    index: dict[tuple[str, str, str, str, str, str, str], Any],
+    campaign: str,
+    channel: str,
+    category: str,
+    process: str,
+    dataset: str,
+    variable: str,
+    variation: str,
+):
+    """Get an input histogram from the index or `None` if it is missing."""
+    key = (campaign, channel, category, variable, variation, process, dataset)
+    return index.get(key)
 
 
 def _get_input_histogram(
@@ -44,15 +58,67 @@ def _get_input_histogram(
     variation: str,
 ):
     """Get an input histogram from the index or raise a `ValueError`."""
-    key = (campaign, channel, category, variable, variation, process, dataset)
-    if key not in index:
+    hist = _find_input_histogram(
+        index,
+        campaign,
+        channel,
+        category,
+        process,
+        dataset,
+        variable,
+        variation,
+    )
+    if hist is None:
         raise ValueError(
             "No matching histogram found for campaign "
             + f"{campaign}, channel {channel}, category {category}, process "
             + f"{process}, dataset {dataset}, variable {variable}, variation "
             + variation
         )
-    return index[key]
+    return hist
+
+
+def _get_shifted_input_histogram(
+    index: dict[tuple[str, str, str, str, str, str, str], Any],
+    campaign: str,
+    channel: str,
+    category: str,
+    process: str,
+    dataset: str,
+    variable: str,
+    variation: str,
+):
+    """
+    Get the input histogram of a shifted variation of a dataset.
+
+    The creation of the specs skips shifted contexts that change nothing and
+    shifts that are missing in the files of a dataset. In both cases the
+    nominal histogram of the dataset is the correct shifted histogram, so it
+    is returned if the shifted histogram is missing. A missing nominal
+    histogram raises a `ValueError`.
+    """
+    hist = _find_input_histogram(
+        index,
+        campaign,
+        channel,
+        category,
+        process,
+        dataset,
+        variable,
+        variation,
+    )
+    if hist is not None:
+        return hist
+    return _get_input_histogram(
+        index,
+        campaign,
+        channel,
+        category,
+        process,
+        dataset,
+        variable,
+        "nominal",
+    )
 
 
 def merge_histograms(
@@ -64,8 +130,50 @@ def merge_histograms(
     variables: list[str],
     histograms_dir: Path,
     output_file: Path,
+    systematics_cfg: SystematicsConfig | None = None,
+    systematics_fn_path: str | None = None,
 ):
+    """
+    Merge the per-dataset histograms into one file with a histogram per process.
+
+    Parameters
+    ----------
+    inventory_factory_fn_path, inventory_factory_kwargs
+        The inventory factory function and its arguments.
+
+    campaigns, channels, categories, variables
+        The campaigns, channels, category patterns and variables to merge.
+
+    histograms_dir : Path
+        Directory with the per-dataset input histograms.
+
+    output_file : Path
+        The merged output file.
+
+    systematics_cfg : SystematicsConfig | None
+        The systematics settings. `None` or disabled merges only the nominal
+        and the default variations (e.g. `fake_factors`).
+
+    systematics_fn_path : str | None
+        Path of the function returning the systematics of a campaign and
+        channel. Required if systematics are enabled.
+
+    Raises
+    ------
+    ValueError
+        If systematics are enabled without `systematics_fn_path`.
+    """
     global _histogram_keys
+
+    if (
+        systematics_cfg is not None
+        and systematics_cfg.enabled
+        and not systematics_fn_path
+    ):
+        raise ValueError(
+            "Systematics are enabled, but the inventory does not define "
+            "'systematics_fn'."
+        )
 
     # Variable names without channel restrictions, used to select the inputs
     variable_names = [_parse_variable_name(v)[0] for v in variables]
@@ -110,6 +218,8 @@ def merge_histograms(
                     "variable_names": variable_names,
                     "histograms_dir": histograms_dir,
                     "output_file": output_file,
+                    "systematics_cfg": systematics_cfg,
+                    "systematics_fn_path": systematics_fn_path,
                 },
             )
             process.start()
@@ -170,6 +280,8 @@ def _process_pair(
     variable_names: list[str],
     histograms_dir: Path,
     output_file: Path,
+    systematics_cfg: SystematicsConfig | None = None,
+    systematics_fn_path: str | None = None,
 ) -> int:
     """Merge the histograms of one campaign and channel into the output file.
 
@@ -193,6 +305,9 @@ def _process_pair(
         Directory with the per-dataset input histograms.
     output_file
         Existing output file, opened for update.
+    systematics_cfg, systematics_fn_path
+        The systematics settings and the path of the function returning the
+        systematics, see `merge_histograms`.
 
     Returns
     -------
@@ -218,6 +333,8 @@ def _process_pair(
         categories=categories,
         variables=variables,
         histograms_index=histograms_index,
+        systematics_cfg=systematics_cfg,
+        systematics_fn_path=systematics_fn_path,
     )
 
     # Dump the histograms of this pair to the output file
@@ -260,8 +377,24 @@ def _merge_pair(
     categories: list[str],
     variables: list[str],
     histograms_index: dict[tuple[str, str, str, str, str, str, str], Any],
+    systematics_cfg: SystematicsConfig | None = None,
+    systematics_fn_path: str | None = None,
 ) -> dict[str, Any]:
-    """Merge the histograms of one campaign and channel."""
+    """
+    Merge the histograms of one campaign and channel.
+
+    The variations of every process are given by `gen_variations`. The output
+    contains `nominal`, the default variations (e.g. `fake_factors`) and, if
+    systematics are enabled, `<syst>Up/Down`. Shifted variations that are
+    composed with a default variation (`fake_factors-<syst>Up/Down`) only
+    serve the estimation of the jet fakes and are not part of the output.
+
+    A shifted histogram that is missing for a dataset is replaced by the
+    nominal histogram of this dataset. Shifted histograms are only merged for
+    the variables of `systematics_cfg.variables` (all if `None`). For the jet
+    fakes the shifted histograms of the fake factor histogram stage are used,
+    falling back to the nominal jet fakes with a warning.
+    """
     # Store for the output histograms
     histograms_output = {}
 
@@ -277,15 +410,30 @@ def _merge_pair(
     campaign_inst = inventory.campaign
     channel_inst = inventory.channel
 
+    # Get the systematics of this campaign and channel
+    systematics: list[Any] = []
+    if systematics_cfg is not None and systematics_cfg.enabled:
+        if not systematics_fn_path:
+            raise ValueError(
+                "Systematics are enabled, but the inventory does not define "
+                "'systematics_fn'."
+            )
+        systematics = list(
+            load_fn(systematics_fn_path)(campaign_inst, channel_inst)
+        )
+
     # Processes and their datasets only depend on campaign and channel
     process_insts = list(gen_process_insts(inventory))
-    dataset_names = {
-        process_inst.name: [
-            d.name for d in gen_dataset_insts(inventory, process=process_inst)
-        ]
+    dataset_insts = {
+        process_inst.name: list(
+            gen_dataset_insts(inventory, process=process_inst)
+        )
         for process_inst in process_insts
         if process_inst.name != "jetfakes"  # TODO more generic
     }
+
+    # Jet fakes shifts without a histogram, to warn once per shift
+    warned_jetfakes_shifts: set[str] = set()
 
     for category_inst in gen_category_insts(channel_inst, categories):
         category = category_inst.name
@@ -306,6 +454,13 @@ def _merge_pair(
             # Get the variable instance
             variable_inst = inventory.variables.get(variable)
 
+            # Shifted histograms only exist for the configured variables
+            variable_is_shifted = (
+                systematics_cfg is None
+                or systematics_cfg.variables is None
+                or variable in systematics_cfg.variables
+            )
+
             logger.debug(
                 "\n".join(
                     [
@@ -324,50 +479,70 @@ def _merge_pair(
                 if skip_process_in_category(category_inst, process_inst):
                     continue
 
-                for variation_class in ["nominal"] + default_variations:
-                    # Get information from the variation
-                    variation_name = "nominal"
-                    if not isinstance(variation_class, str):
-                        variation = variation_class(
-                            campaign_inst=campaign_inst,
-                            channel_inst=channel_inst,
-                            category_inst=category_inst,
-                            process_inst=process_inst,
-                        )
-                        variation_name = variation_class.name
+                # Handle jetfakes histograms
+                # TODO needs to be done more generic
+                is_jetfakes = process_inst.name == "jetfakes"
+                datasets = (
+                    ["jetfakes"]
+                    if is_jetfakes
+                    else [d.name for d in dataset_insts[process_inst.name]]
+                )
 
-                        # Check if this process is skipped
-                        if variation.skip():
-                            continue
+                # The variation names do not depend on the dataset of a
+                # process (data and MC are never mixed within a process), so
+                # the first dataset represents the process. The jet fakes
+                # have no datasets.
+                representative = (
+                    dataset_insts[process_inst.name][0]
+                    if not is_jetfakes and dataset_insts[process_inst.name]
+                    else None
+                )
 
-                    # Handle jetfakes histograms
-                    # TODO needs to be done more generic
-                    if process_inst.name == "jetfakes":  # TODO more generic
-                        to_sum_names = [process_inst.name]
-                    else:
-                        to_sum_names = dataset_names[process_inst.name]
+                for variation_name, variation in gen_variations(
+                    campaign_inst,
+                    channel_inst,
+                    category_inst,
+                    process_inst,
+                    representative,
+                    systematics_cfg,
+                    systematics,
+                ):
+                    is_shift = isinstance(variation, ShiftVariation)
 
-                    # Get the input histograms of all datasets
-                    to_sum = [
-                        _get_input_histogram(
+                    # Shifts composed with a default variation, i.e.
+                    # `fake_factors-<syst>Up`, only enter the jet fakes
+                    if is_shift and variation.base is not None:
+                        continue
+
+                    # Shifted histograms exist for the configured variables
+                    if is_shift and not variable_is_shifted:
+                        continue
+
+                    # Get the histogram of the process
+                    if is_jetfakes:
+                        hist = _get_jetfakes_histogram(
                             histograms_index,
-                            campaign=campaign,
-                            channel=channel,
-                            category=category,
-                            process=process_inst.name,
-                            dataset=dataset,
-                            variable=variable,
-                            variation=variation_name,
+                            campaign,
+                            channel,
+                            category,
+                            process_inst.name,
+                            variable,
+                            variation_name,
+                            is_shift,
+                            warned_jetfakes_shifts,
                         )
-                        for dataset in to_sum_names
-                    ]
-
-                    # Get the summed histogram. Jetfakes are used as they
-                    # are, without a copy.
-                    if process_inst.name == "jetfakes":
-                        hist = to_sum[0].histogram
                     else:
-                        hist = add_histograms([h.histogram for h in to_sum])
+                        hist = _sum_datasets(
+                            histograms_index,
+                            campaign,
+                            channel,
+                            category,
+                            process_inst.name,
+                            datasets,
+                            variable,
+                            variation_name,
+                            is_shift,
+                        )
 
                     # Set canonical histogram name and put output
                     # histogram into the dictionary for later use
@@ -383,3 +558,102 @@ def _merge_pair(
                     histograms_output[key] = hist
 
     return histograms_output
+
+
+def _sum_datasets(
+    index: dict[tuple[str, str, str, str, str, str, str], Any],
+    campaign: str,
+    channel: str,
+    category: str,
+    process: str,
+    datasets: list[str],
+    variable: str,
+    variation: str,
+    is_shift: bool,
+):
+    """
+    Sum the histograms of the datasets of a process.
+
+    For a shifted variation, the nominal histogram replaces the shifted
+    histogram of the datasets that do not have it.
+    """
+    get = _get_shifted_input_histogram if is_shift else _get_input_histogram
+    to_sum = [
+        get(
+            index,
+            campaign=campaign,
+            channel=channel,
+            category=category,
+            process=process,
+            dataset=dataset,
+            variable=variable,
+            variation=variation,
+        )
+        for dataset in datasets
+    ]
+    return add_histograms([h.histogram for h in to_sum])
+
+
+def _get_jetfakes_histogram(
+    index: dict[tuple[str, str, str, str, str, str, str], Any],
+    campaign: str,
+    channel: str,
+    category: str,
+    process: str,
+    variable: str,
+    variation: str,
+    is_shift: bool,
+    warned: set[str],
+):
+    """
+    Get the jet fakes histogram of a variation.
+
+    The jet fakes are used as they are, without a copy, except for a shift
+    that is missing. Then a copy of the nominal jet fakes is returned and a
+    warning is logged once per shift (tracked in `warned`).
+    """
+    hist = _find_input_histogram(
+        index,
+        campaign,
+        channel,
+        category,
+        process,
+        process,
+        variable,
+        variation,
+    )
+    if hist is not None:
+        return hist.histogram
+
+    # A missing nominal histogram raises as for every other process
+    if not is_shift:
+        return _get_input_histogram(
+            index,
+            campaign,
+            channel,
+            category,
+            process,
+            process,
+            variable,
+            variation,
+        ).histogram
+
+    if variation not in warned:
+        warned.add(variation)
+        logger.warning(
+            f"No jet fakes histogram for shift {variation} in campaign "
+            + f"{campaign}, channel {channel}, the nominal jet fakes are "
+            + "used instead. Run the fake factor histograms with the "
+            + "systematics enabled."
+        )
+    nominal = _get_input_histogram(
+        index,
+        campaign,
+        channel,
+        category,
+        process,
+        process,
+        variable,
+        "nominal",
+    )
+    return nominal.histogram.Clone()
