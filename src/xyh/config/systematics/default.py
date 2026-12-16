@@ -75,9 +75,11 @@ def _tau_shifts() -> list[NtupleShift]:
 
 
 def _lepton_shifts() -> list[NtupleShift]:
-    # TODO The electron stems are the ones seen in the mt files (veto flags).
-    # Add the electron ID, isolation and trigger stems of the et and tt
-    # channels once their branch lists have been inspected.
+    # The shifts are not restricted to channels: the ntuples of a channel only
+    # contain the shifts that apply to it (checked on the 2024 DY files of all
+    # channels), and shifts that are missing in the files or do not change a
+    # context are skipped. Lepton energy scale and resolution shifts exist in
+    # all channels, since they enter the extra lepton vetoes.
     muon = _shifts(
         [
             "CMS_eff_m_id_{year}",
@@ -88,14 +90,25 @@ def _lepton_shifts() -> list[NtupleShift]:
             "CMS_scale_m_stat_{year}",
             "CMS_scale_m_syst",
         ],
-        channels=("mt",),
     )
     electron = _shifts(
-        ["CMS_scale_e_{year}", "CMS_res_e_{year}"],
-        channels=("et",),
+        [
+            "CMS_eff_e_id_{year}",
+            "CMS_eff_e_reco_{year}",
+            "CMS_eff_e_trigger_{year}",
+            "CMS_res_e_{year}",
+            "CMS_scale_e_{year}",
+        ],
     )
-    # TODO Tau trigger shifts of the et and tt channels
-    trigger = _shifts(["CMS_trig_t_mutau_Medium_eff_{year}"], channels=("mt",))
+
+    # Tau legs of the cross triggers and the ditau trigger
+    trigger = _shifts(
+        [
+            "CMS_trig_t_etau_Medium_eff_{year}",
+            "CMS_trig_t_mutau_Medium_eff_{year}",
+            "CMS_trig_t_ditau_Medium_eff_{year}",
+        ],
+    )
     return muon + electron + trigger
 
 

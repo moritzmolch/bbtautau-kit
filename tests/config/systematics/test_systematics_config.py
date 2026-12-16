@@ -106,9 +106,21 @@ class TestGetSystematics:
 
     def test_channel_specific_shifts_are_selected(self):
         mt = {s.name for s in get_systematics(_campaign(), _channel("mt"))}
-        et = {s.name for s in get_systematics(_campaign(), _channel("et"))}
-        assert "CMS_eff_m_id_2024" in mt and "CMS_eff_m_id_2024" not in et
-        assert "CMS_scale_e_2024" in et and "CMS_scale_e_2024" not in mt
+        mm = {s.name for s in get_systematics(_campaign(), _channel("mm"))}
+        tau = "CMS_eff_t_DeepTau2018v2p5_VSjet_dm_DM0_pt20to40_2024"
+        assert tau in mt and tau not in mm
+
+    def test_lepton_shifts_apply_to_all_channels(self):
+        for channel in ("ee", "mm", "em", "et", "mt", "tt"):
+            names = {
+                s.name for s in get_systematics(_campaign(), _channel(channel))
+            }
+            assert {
+                "CMS_eff_m_id_2024",
+                "CMS_eff_e_id_2024",
+                "CMS_scale_e_2024",
+                "CMS_trig_t_ditau_Medium_eff_2024",
+            } <= names
 
     def test_lumi_values_are_placeholders(self):
         norms = [
