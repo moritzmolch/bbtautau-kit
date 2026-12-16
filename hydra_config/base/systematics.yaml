@@ -1,0 +1,10 @@
+# Systematic uncertainties, see `xyh.config.systematics`.
+#
+# If disabled, productions are identical to productions without systematics.
+enabled: false
+# `fnmatch` patterns of the datacard names that are used / dropped
+include: ["*"]
+exclude: []
+# Variables that are filled in shifted contexts, e.g. [max_score]. `null`
+# fills all variables. Nominal and fake factor contexts always get all.
+variables: null

@@ -7,6 +7,9 @@ factory_fn_kwargs:
 filters_fn: "xyh.filters.default_filters_for_normalization_corrections"
 weights_fn: "xyh.weights.default_weights_for_z_pt_corrections"
 
+# Function returning the systematics of a campaign and channel
+systematics_fn: "xyh.config.systematics.get_systematics"
+
 # Analysis context: campaigns, channels, categories, and variables to process
 campaigns:
 - "2022_pre_ee_nano_v12"
