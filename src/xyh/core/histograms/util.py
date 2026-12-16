@@ -113,8 +113,11 @@ def load_all(
         if not hist_keys:
             continue
 
-        # Open the ROOT file and load all histograms
+        # Open the ROOT file and load all histograms. Python takes ownership
+        # of the file, since closed but never deleted files make every
+        # further `TFile.Open` slower.
         rf = ROOT.TFile.Open(str(output_file_path), "READ")
+        ROOT.SetOwnership(rf, True)
         for hist_key in hist_keys:
             # Get the analysis context from the histogram key, which has the
             # form 'campaign/channel/category/process/dataset/variable__variation'
@@ -134,6 +137,10 @@ def load_all(
                 raise ValueError(
                     f"Histogram {hist_key} not found in {output_file_path}"
                 )
+
+            # Python takes ownership of the detached histogram, so that it
+            # is deleted with its last reference instead of leaking
+            ROOT.SetOwnership(hist, True)
             loaded.setdefault(hist_key, []).append(
                 TH1Wrapper(
                     campaign=campaign,

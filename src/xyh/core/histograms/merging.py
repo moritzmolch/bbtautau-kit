@@ -1,4 +1,6 @@
 import logging
+import multiprocessing
+import traceback
 from itertools import product
 from pathlib import Path
 from time import time
@@ -26,6 +28,9 @@ from xyh.variations import default_variations
 
 # Set up logging
 logger = logging.getLogger(__name__)
+
+# Histogram keys shared with the child processes, set by `merge_histograms`
+_histogram_keys: dict[str, list[str]] | None = None
 
 
 def _get_input_histogram(
@@ -60,11 +65,15 @@ def merge_histograms(
     histograms_dir: Path,
     output_file: Path,
 ):
+    global _histogram_keys
+
     # Variable names without channel restrictions, used to select the inputs
     variable_names = [_parse_variable_name(v)[0] for v in variables]
 
-    # Parse the histogram keys once, since this is slow for large productions
-    histogram_keys = load_json(histograms_dir / "histogram_keys.json.gz")
+    # Parse the histogram keys once, since this is slow for large productions.
+    # They are shared with the child processes through the module global
+    # instead of being pickled for every pair.
+    _histogram_keys = load_json(histograms_dir / "histogram_keys.json.gz")
 
     # Create the parent directory of the output file
     parent_dir = output_file.parent
@@ -72,50 +81,153 @@ def merge_histograms(
         parent_dir.mkdir(parents=True, exist_ok=True)
         logger.debug(f"Created directory {parent_dir}")
 
-    # Put all histograms into a single output file, written pair by pair
-    root_file = ROOT.TFile.Open(str(output_file), "RECREATE")
+    # Create an empty output file, which the pairs are appended to
+    ROOT.TFile.Open(str(output_file), "RECREATE").Close()
+
+    # Every pair is processed in a fresh child process. ROOT registers the
+    # UUID of each directory it reads in a global table, which is never pruned
+    # and searched linearly when directories are deleted. Reading many
+    # directories in one process therefore makes every further pair slower.
+    # The "fork" context lets the children inherit the keys and the state of
+    # this module without pickling.
+    context = multiprocessing.get_context("fork")
     try:
-        # Process one campaign and channel at a time, so that only the
-        # histograms of this pair are kept alive
         for campaign, channel in product(campaigns, channels):
             start = time()
 
-            # Load the input histograms of this pair and index them
-            histograms = load_all(
-                histograms_dir,
-                campaigns=[campaign],
-                channels=[channel],
-                variables=variable_names,
-                histogram_keys=histogram_keys,
+            # Run the pair in a child process and wait for it
+            receiver, sender = context.Pipe(duplex=False)
+            process = context.Process(
+                target=_pair_worker,
+                kwargs={
+                    "connection": sender,
+                    "inventory_factory_fn_path": inventory_factory_fn_path,
+                    "inventory_factory_kwargs": dict(inventory_factory_kwargs),
+                    "campaign": campaign,
+                    "channel": channel,
+                    "categories": list(categories),
+                    "variables": list(variables),
+                    "variable_names": variable_names,
+                    "histograms_dir": histograms_dir,
+                    "output_file": output_file,
+                },
             )
-            histograms_index = index_histograms_by_key(histograms)
+            process.start()
+            sender.close()
+            try:
+                # Receive the result before joining, so that a large message
+                # can never block the child
+                message = receiver.recv() if receiver.poll(None) else None
+            except EOFError:
+                message = None
+            finally:
+                receiver.close()
+                process.join()
 
-            # Merge the histograms of this pair
-            histograms_output = _merge_pair(
-                inventory_factory_fn_path=inventory_factory_fn_path,
-                inventory_factory_kwargs=inventory_factory_kwargs,
-                campaign=campaign,
-                channel=channel,
-                categories=categories,
-                variables=variables,
-                histograms_index=histograms_index,
-            )
-
-            # Dump the histograms of this pair to the output file
-            _write_histograms(root_file, histograms_output)
+            # Raise if the child failed
+            if message is None or message[0] != "ok":
+                details = message[1] if message else "no error message"
+                raise RuntimeError(
+                    f"Merging histograms for campaign {campaign}, channel "
+                    + f"{channel} failed (exit code {process.exitcode}): "
+                    + details
+                )
 
             logger.info(
-                f"Merged {len(histograms_output)} histograms for campaign "
+                f"Merged {message[1]} histograms for campaign "
                 + f"{campaign}, channel {channel} in "
                 + f"{round(time() - start, 2)} s"
             )
+    finally:
+        _histogram_keys = None
 
-            # Drop the references to free the histograms before the next pair
-            del histograms, histograms_index, histograms_output
+    logger.info(f"Wrote merged histograms to {output_file}")
+
+
+def _pair_worker(connection: Any, **kwargs: Any):
+    """Run `_process_pair` in a child process and report the outcome.
+
+    Sends `("ok", n_histograms)` or `("error", traceback)` through the
+    connection.
+    """
+    try:
+        n_histograms = _process_pair(**kwargs)
+        connection.send(("ok", n_histograms))
+    except BaseException:
+        connection.send(("error", traceback.format_exc()))
+        raise
+    finally:
+        connection.close()
+
+
+def _process_pair(
+    inventory_factory_fn_path: str,
+    inventory_factory_kwargs: dict[str, Any],
+    campaign: str,
+    channel: str,
+    categories: list[str],
+    variables: list[str],
+    variable_names: list[str],
+    histograms_dir: Path,
+    output_file: Path,
+) -> int:
+    """Merge the histograms of one campaign and channel into the output file.
+
+    The histogram keys are taken from the module global `_histogram_keys`.
+
+    Parameters
+    ----------
+    inventory_factory_fn_path
+        Path of the inventory factory function.
+    inventory_factory_kwargs
+        Keyword arguments of the inventory factory function.
+    campaign, channel
+        Campaign and channel to process.
+    categories
+        Category names or patterns to merge.
+    variables
+        Variable arguments, optionally restricted to channels.
+    variable_names
+        Variable names without channel restrictions, used to select inputs.
+    histograms_dir
+        Directory with the per-dataset input histograms.
+    output_file
+        Existing output file, opened for update.
+
+    Returns
+    -------
+    int
+        Number of written histograms.
+    """
+    # Load the input histograms of this pair and index them
+    histograms = load_all(
+        histograms_dir,
+        campaigns=[campaign],
+        channels=[channel],
+        variables=variable_names,
+        histogram_keys=_histogram_keys,
+    )
+    histograms_index = index_histograms_by_key(histograms)
+
+    # Merge the histograms of this pair
+    histograms_output = _merge_pair(
+        inventory_factory_fn_path=inventory_factory_fn_path,
+        inventory_factory_kwargs=inventory_factory_kwargs,
+        campaign=campaign,
+        channel=channel,
+        categories=categories,
+        variables=variables,
+        histograms_index=histograms_index,
+    )
+
+    # Dump the histograms of this pair to the output file
+    root_file = ROOT.TFile.Open(str(output_file), "UPDATE")
+    try:
+        _write_histograms(root_file, histograms_output)
     finally:
         root_file.Close()
 
-    logger.info(f"Wrote merged histograms to {output_file}")
+    return len(histograms_output)
 
 
 def _write_histograms(root_file: Any, histograms_output: dict[str, Any]):
