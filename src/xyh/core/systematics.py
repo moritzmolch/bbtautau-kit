@@ -166,18 +166,31 @@ class ShiftVariation(BaseVariation):
 
     base : BaseVariation | None
         Variation that is applied before the shift.
+
+    extra_weights : dict[str, str]
+        Weights (name to nominal expression) that are appended before the
+        shift is applied, e.g. `{"pdf_weight": "pdf_weight"}` for weights
+        that are one in the nominal case and not part of the nominal
+        weights. Weights whose name is already present are not added.
     """
 
     column_map: dict[str, str]
     base: BaseVariation | None
+    extra_weights: dict[str, str]
 
     def __init__(
         self,
         name: str,
         column_map: Mapping[str, str],
         base: BaseVariation | None = None,
+        extra_weights: Mapping[str, str] | None = None,
     ):
-        super().__init__(name=name, column_map=dict(column_map), base=base)
+        super().__init__(
+            name=name,
+            column_map=dict(column_map),
+            base=base,
+            extra_weights=dict(extra_weights or {}),
+        )
 
     def skip(self) -> bool:
         return self.base.skip() if self.base is not None else False
@@ -204,9 +217,15 @@ class ShiftVariation(BaseVariation):
             The expressions of the base context.
         """
 
-        if self.base is None:
-            return filters, weights
-        return self.base.apply(filters, weights)
+        if self.base is not None:
+            filters, weights = self.base.apply(filters, weights)
+
+        # Append the weights that only enter the shifted variation
+        if self.extra_weights:
+            weights = OrderedDict(weights)
+            for name, expression in self.extra_weights.items():
+                weights.setdefault(name, expression)
+        return filters, weights
 
     def used_column_map(
         self,
@@ -295,6 +314,37 @@ def column_map_of_shift(
 
 
 _DIRECTIONS = ("Up", "Down")
+
+
+def _extra_weights(
+    shift: NtupleShift,
+    column_map: Mapping[str, str],
+) -> dict[str, str]:
+    """
+    Get the weights that a shift adds to its variations.
+
+    The weight of the shift is only added if the files of the dataset contain
+    a shifted branch of it, so that datasets without the branch (e.g.
+    without LHE weights) never read the nominal column.
+
+    Parameters
+    ----------
+    shift : NtupleShift
+        The shift.
+
+    column_map : Mapping[str, str]
+        The column map of the shift for the dataset.
+
+    Returns
+    -------
+    dict[str, str]
+        Mapping of the weight name to its nominal expression, empty if the
+        shift has no weight or the dataset does not contain it.
+    """
+
+    if shift.weight is None or shift.weight not in column_map:
+        return {}
+    return {shift.weight: shift.weight}
 
 
 def gen_variations(
@@ -402,13 +452,15 @@ def gen_variations(
     # Plain shifts of the nominal context
     for shift in shifts:
         for direction in _DIRECTIONS:
+            column_map = column_map_of_shift(
+                shift.shift, direction, shift_columns
+            )
             yield (
                 f"{shift.name}{direction}",
                 ShiftVariation(
                     name=f"{shift.name}{direction}",
-                    column_map=column_map_of_shift(
-                        shift.shift, direction, shift_columns
-                    ),
+                    column_map=column_map,
+                    extra_weights=_extra_weights(shift, column_map),
                 ),
             )
 
@@ -418,13 +470,15 @@ def gen_variations(
         for shift in shifts:
             for direction in _DIRECTIONS:
                 name = f"{base.name}-{shift.name}{direction}"
+                column_map = column_map_of_shift(
+                    shift.shift, direction, shift_columns
+                )
                 yield (
                     name,
                     ShiftVariation(
                         name=name,
-                        column_map=column_map_of_shift(
-                            shift.shift, direction, shift_columns
-                        ),
+                        column_map=column_map,
                         base=base,
+                        extra_weights=_extra_weights(shift, column_map),
                     ),
                 )

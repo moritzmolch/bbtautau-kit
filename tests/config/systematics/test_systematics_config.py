@@ -129,3 +129,16 @@ class TestGetSystematics:
             if isinstance(s, Normalization)
         ]
         assert norms and all(n.value is None for n in norms)
+
+
+def test_theory_shifts_carry_their_weights():
+    weights = {
+        s.name: s.weight
+        for s in get_systematics(_campaign(), _channel("mt"))
+        if isinstance(s, NtupleShift)
+    }
+    assert weights["pdf"] == "pdf_weight"
+    assert weights["alpha_s"] == "alphas_weight"
+    assert weights["QCDscale_ren"] == "lhe_scale_weight"
+    assert weights["ps_fsr"] == "ps_weight"
+    assert weights["CMS_pileup_2024"] is None

@@ -120,14 +120,28 @@ def _weight_shifts() -> list[NtupleShift]:
             "CMS_btag_fixedWP_bc_uncorrelated_{year}",
             "CMS_btag_fixedWP_lf_correlated",
             "CMS_btag_fixedWP_lf_uncorrelated_{year}",
-            "pdf",
-            "alpha_s",
-            "QCDscale_fac",
-            "QCDscale_ren",
-            "ps_isr",
-            "ps_fsr",
         ]
     )
+
+
+def _theory_shifts() -> list[NtupleShift]:
+    # The theory weights are one in the nominal case and not part of the
+    # nominal weights, so the shifts add them. The shifted weights are not
+    # normalized to the inclusive cross section, since the ntuples do not
+    # contain the sums of the shifted weights before the selection.
+    # TODO Normalize to acceptance and shape effects once these sums exist
+    weights = {
+        "pdf": "pdf_weight",
+        "alpha_s": "alphas_weight",
+        "QCDscale_fac": "lhe_scale_weight",
+        "QCDscale_ren": "lhe_scale_weight",
+        "ps_isr": "ps_weight",
+        "ps_fsr": "ps_weight",
+    }
+    return [
+        NtupleShift(name=name, shift=name, weight=weight)
+        for name, weight in weights.items()
+    ]
 
 
 def _normalizations() -> list[Normalization]:
@@ -172,6 +186,7 @@ def get_systematics(
         + _tau_shifts()
         + _lepton_shifts()
         + _weight_shifts()
+        + _theory_shifts()
     )
 
     # Resolve the templates and select the shifts of this campaign and channel

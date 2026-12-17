@@ -112,6 +112,14 @@ class NtupleShift:
     campaigns : tuple[str, ...] | None
         Names of the campaigns the shift applies to. `None` means all
         campaigns.
+
+    weight : str | None
+        Nominal weight column that is multiplied in the shifted variations
+        only, e.g. `pdf_weight` for the theory shifts. Such weights are one
+        in the nominal case and therefore not part of the nominal weights,
+        so the shift would otherwise not find any column to replace. The
+        weight is only added for datasets whose files contain the shift.
+        Default: `None`.
     """
 
     name: str
@@ -119,6 +127,7 @@ class NtupleShift:
     processes: tuple[str, ...] = ("*",)
     channels: tuple[str, ...] | None = None
     campaigns: tuple[str, ...] | None = None
+    weight: str | None = None
 
     def __post_init__(self):
         _check_name(self.name, "name of a shift")
@@ -148,6 +157,7 @@ class NtupleShift:
             processes=self.processes,
             channels=self.channels,
             campaigns=self.campaigns,
+            weight=self.weight,
         )
 
     def applies_to(self, campaign_inst, channel_inst, process_inst) -> bool:

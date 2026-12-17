@@ -299,3 +299,68 @@ class TestGenVariations:
         shifts = [NtupleShift(name="jes", shift="stem")]
         variations = dict(gen_variations(**insts, cfg=cfg, systematics=shifts))
         assert variations["jesUp"].column_map == {}  # pyright: ignore
+
+
+class TestShiftWeights:
+    @pytest.fixture
+    def pdf(self):
+        return [NtupleShift(name="pdf", shift="pdf", weight="pdf_weight")]
+
+    def _variations(self, insts, cfg, shifts, columns):
+        return dict(
+            gen_variations(
+                **insts, cfg=cfg, systematics=shifts, shift_columns=columns
+            )
+        )
+
+    def test_weight_is_added_and_shifted_if_dataset_has_shift(
+        self, insts, cfg, default, pdf
+    ):
+        columns = {
+            "pdfUp": frozenset({"pdf_weight"}),
+            "pdfDown": frozenset({"pdf_weight"}),
+        }
+        up = self._variations(insts, cfg, pdf, columns)["pdfUp"]
+        nominal = OrderedDict(lumi="lumi_weight")
+        _, weights = up.apply(OrderedDict(), nominal)  # pyright: ignore
+        assert weights == OrderedDict(
+            lumi="lumi_weight", pdf_weight="pdf_weight__pdfUp"
+        )
+        assert nominal == OrderedDict(lumi="lumi_weight")
+
+    def test_added_weight_makes_shift_used(self, insts, cfg, default, pdf):
+        columns = {"pdfUp": frozenset({"pdf_weight"})}
+        up = self._variations(insts, cfg, pdf, columns)["pdfUp"]
+        used = up.used_column_map(  # pyright: ignore
+            OrderedDict(sel="pt_1 > 20"), OrderedDict(lumi="lumi_weight")
+        )
+        assert used == {"pdf_weight": "pdf_weight__pdfUp"}
+
+    def test_weight_not_added_if_dataset_lacks_shift(
+        self, insts, cfg, default, pdf
+    ):
+        up = self._variations(insts, cfg, pdf, {})["pdfUp"]
+        _, weights = up.apply(  # pyright: ignore
+            OrderedDict(), OrderedDict(lumi="lumi_weight")
+        )
+        assert weights == OrderedDict(lumi="lumi_weight")
+
+    def test_weight_already_in_nominal_weights_is_not_duplicated(
+        self, insts, cfg, default, pdf
+    ):
+        columns = {"pdfUp": frozenset({"pdf_weight"})}
+        up = self._variations(insts, cfg, pdf, columns)["pdfUp"]
+        _, weights = up.apply(  # pyright: ignore
+            OrderedDict(), OrderedDict(pdf_weight="pdf_weight")
+        )
+        assert weights == OrderedDict(pdf_weight="pdf_weight__pdfUp")
+
+    def test_composed_fake_factor_shift_adds_weight(
+        self, insts, cfg, default, pdf
+    ):
+        columns = {"pdfUp": frozenset({"pdf_weight"})}
+        up = self._variations(insts, cfg, pdf, columns)["ff-pdfUp"]
+        _, weights = up.apply(OrderedDict(), OrderedDict())  # pyright: ignore
+        assert weights == OrderedDict(
+            ff="fake_factor", pdf_weight="pdf_weight__pdfUp"
+        )
