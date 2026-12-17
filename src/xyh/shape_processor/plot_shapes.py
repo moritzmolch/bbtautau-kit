@@ -21,6 +21,13 @@ def main(cfg: DictConfig):
     # plain Python objects, so that the plot tasks can be sent to worker
     # processes.
     inventory_cfg = OmegaConf.to_container(cfg["inventory"], resolve=True)
+    systematics = bool(cfg["control_plots"].get("systematics", False))
+    systematics_fn_path = inventory_cfg.get("systematics_fn")
+    if systematics and not systematics_fn_path:
+        raise ValueError(
+            "control_plots.systematics is enabled, but the inventory has no "
+            "'systematics_fn'."
+        )
     plot_shapes(
         inventory_factory_fn_path=inventory_cfg["factory_fn"],
         inventory_factory_kwargs=inventory_cfg["factory_fn_kwargs"],
@@ -32,6 +39,13 @@ def main(cfg: DictConfig):
         output_dir=Path(cfg["output_dir"]),
         extensions=list(cfg["control_plots"]["extensions"]),
         num_workers=cfg.get("num_workers", 1),
+        systematics=systematics,
+        systematics_fn_path=systematics_fn_path if systematics else None,
+        systematics_config=(
+            OmegaConf.to_container(cfg["systematics"], resolve=True)
+            if systematics
+            else None
+        ),
     )
 
 

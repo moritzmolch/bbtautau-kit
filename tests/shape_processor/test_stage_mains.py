@@ -133,6 +133,9 @@ class TestPlotShapesMain:
             output_dir=Path("plots"),
             extensions=["png", "pdf"],
             num_workers=4,
+            systematics=False,
+            systematics_fn_path=None,
+            systematics_config=None,
         )
         kwargs = mock.call_args.kwargs
         assert type(kwargs["inventory_factory_kwargs"]) is dict

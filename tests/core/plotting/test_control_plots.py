@@ -9,6 +9,7 @@ import pytest
 import ROOT
 from order import Channel
 
+from xyh.config.systematics import Normalization
 from xyh.core.plotting import control_plots
 from xyh.core.plotting.control_plots import (
     _build_plot_tasks,
@@ -154,6 +155,8 @@ class TestBuildPlotTasks:
             "merged_histograms_file": Path("/in/merged.root"),
             "output_dir": Path("/out"),
             "extensions": ["png"],
+            "systematics_fn_path": None,
+            "systematics_config": None,
         }
 
     def test_tasks_are_picklable(self, inventories):
@@ -384,6 +387,10 @@ class TestPlotShapes:
         plot_shapes(**_task_args())
         assert run.call_args.args[2] == 1
 
+    def test_systematics_without_fn_path_raises(self, inventories):
+        with pytest.raises(ValueError, match="systematics_fn_path"):
+            plot_shapes(**_task_args(), systematics=True)
+
 
 class TestPlotCategoryVariableSkippedProcesses:
     """Processes skipped by the category are neither read nor plotted."""
@@ -437,3 +444,123 @@ class TestPlotCategoryVariableSkippedProcesses:
         )
         _plot_category_variable(_task(merged_file, tmp_path))
         assert sorted(seen) == ["a1", "a2", "b1", "d1", "d2", "s1"]
+
+
+def _th1(name, values, errors=None):
+    hist = ROOT.TH1D(name, name, len(values), 0.0, float(len(values)))
+    hist.Sumw2()
+    for i, value in enumerate(values, start=1):
+        hist.SetBinContent(i, value)
+        hist.SetBinError(i, 0.0 if errors is None else errors[i - 1])
+    return hist
+
+
+class TestBackgroundUncertainty:
+    """Uncertainty of the total background from a merged histogram file."""
+
+    @pytest.fixture
+    def nominals(self):
+        return {"a": _th1("a", [100.0, 100.0]), "b": _th1("b", [50.0, 50.0])}
+
+    @pytest.fixture
+    def write(self, tmp_path):
+        """Write shifted histograms and return the open file."""
+        files = []
+
+        def _write(entries):
+            f = ROOT.TFile.Open(str(tmp_path / "shifts.root"), "RECREATE")
+            for key, values in entries.items():
+                dir_name, _, name = key.rpartition("/")
+                (f.GetDirectory(dir_name) or f.mkdir(dir_name)).cd()
+                _th1(name, values).Write()
+            f.Close()
+            f = ROOT.TFile.Open(str(tmp_path / "shifts.root"), "READ")
+            files.append(f)
+            return f
+
+        yield _write
+        for f in files:
+            f.Close()
+
+    @staticmethod
+    def _call(f, nominals, shifts=(), norms=(), channel="tt"):
+        return control_plots._background_uncertainty(
+            f, "c/tt/cat", "pt", list(nominals), nominals, tuple(shifts),
+            norms, "c", channel,
+        )  # fmt: skip
+
+    @staticmethod
+    def _key(process, shift):
+        return f"c/tt/cat/{process}/pt__{shift}"
+
+    def test_stat_only_without_systematics(self, write):
+        nominals = {"a": _th1("a", [9.0], [3.0]), "b": _th1("b", [4.0], [4.0])}
+        f = write({self._key("a", "x__nominal"): [1.0]})
+        lower, upper = self._call(f, nominals)
+        assert lower == pytest.approx([5.0])
+        assert upper == pytest.approx([5.0])
+
+    def test_shift_missing_for_one_process_falls_back_to_nominal(
+        self, write, nominals
+    ):
+        f = write(
+            {
+                self._key("a", "jesUp"): [110.0, 110.0],
+                self._key("a", "jesDown"): [90.0, 90.0],
+            }
+        )
+        lower, upper = self._call(f, nominals, shifts=["jes"])
+        # only process a deviates (by 10), b stays at nominal
+        assert lower == pytest.approx([10.0, 10.0])
+        assert upper == pytest.approx([10.0, 10.0])
+
+    def test_shift_found_nowhere_is_not_a_source(self, write, nominals):
+        f = write({self._key("a", "otherUp"): [1.0, 1.0]})
+        lower, upper = self._call(f, nominals, shifts=["jes"])
+        assert not lower.any()
+        assert not upper.any()
+
+    def test_shifts_of_processes_are_summed_before_deviation(
+        self, write, nominals
+    ):
+        f = write(
+            {
+                self._key("a", "sfUp"): [110.0, 110.0],
+                self._key("a", "sfDown"): [90.0, 90.0],
+                self._key("b", "sfUp"): [55.0, 55.0],
+                self._key("b", "sfDown"): [45.0, 45.0],
+            }
+        )
+        lower, upper = self._call(f, nominals, shifts=["sf"])
+        assert upper == pytest.approx([15.0, 15.0])
+        assert lower == pytest.approx([15.0, 15.0])
+
+    def test_normalization_without_value_is_skipped(self, write, nominals):
+        f = write({self._key("a", "x"): [1.0, 1.0]})
+        norm = Normalization(name="lumi", value=None)
+        lower, upper = self._call(f, nominals, norms=[norm])
+        assert not lower.any()
+        assert not upper.any()
+
+    def test_normalization_applies_only_to_matching_processes(
+        self, write, nominals
+    ):
+        f = write({self._key("a", "x"): [1.0, 1.0]})
+        norm = Normalization(name="xs_a", value=1.1, processes=("a",))
+        lower, upper = self._call(f, nominals, norms=[norm])
+        assert lower == pytest.approx([10.0, 10.0])
+        assert upper == pytest.approx([10.0, 10.0])
+
+    def test_normalization_for_other_channel_is_ignored(self, write, nominals):
+        f = write({self._key("a", "x"): [1.0, 1.0]})
+        norm = Normalization(name="n", value=1.1, channels=("et",))
+        lower, upper = self._call(f, nominals, norms=[norm])
+        assert not lower.any()
+
+    def test_stat_and_systematics_add_in_quadrature(self, write):
+        nominals = {"a": _th1("a", [100.0], [3.0])}
+        f = write({})
+        norm = Normalization(name="n", value=1.04)
+        lower, upper = self._call(f, nominals, norms=[norm])
+        assert lower == pytest.approx([5.0])
+        assert upper == pytest.approx([5.0])
