@@ -9,6 +9,7 @@ import pytest
 from xyh.core.graph import builder
 from xyh.core.graph.node import Node
 from xyh.core.graph.serialization import histogram_keys
+from xyh.core.specs.dataset import apply_default_files_per_chunk
 from xyh.core.specs.specs import Context, Defines, Filter, HistogramsOutput
 from xyh.core.specs.storage import SpecsStorage
 
@@ -885,6 +886,17 @@ class TestChunking:
             "filter": 2,
             "histogram": 2,
         }
+
+    def test_histograms_graph_default_files_per_chunk_splits_into_chunks(
+        self, context, storage, make_dataset, tmp_path
+    ):
+        spec = make_dataset(files={"main": [f"{i}.root" for i in range(5)]})
+        (spec,) = apply_default_files_per_chunk([spec], 2)
+        storage.get_dataset_spec.side_effect = lambda ctx: spec
+        graphs = builder.build_histograms_graph(
+            [context], None, storage, tmp_path
+        )
+        assert len(graphs) == 3
 
     def test_histograms_graph_without_files_per_chunk_is_not_split(
         self, context, storage, tmp_path

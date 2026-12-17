@@ -19,6 +19,11 @@ graph_processing:
   num_workers: 8
   num_threads: 8
   mode: "snapshot"
+  # Maximum number of main ntuple files per graph. Datasets with more files
+  # are split into independent graphs with their own output files, which are
+  # summed when loading. Only in histogram mode. The dataset aux entry
+  # `files_per_chunk` takes precedence. `null` disables.
+  files_per_chunk: null
 
 # Settings for profiling the graph processing in `run_graphs`
 profiling:

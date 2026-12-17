@@ -26,7 +26,10 @@ from xyh.core.graph.executor import execute
 from xyh.core.graph.serialization import graphs_to_specs, histogram_keys
 from xyh.core.io import dump_json
 from xyh.core.specs.binning import create_binning_specs
-from xyh.core.specs.dataset import create_dataset_specs
+from xyh.core.specs.dataset import (
+    apply_default_files_per_chunk,
+    create_dataset_specs,
+)
 from xyh.core.specs.filters_and_weights import create_filters_and_weights_specs
 from xyh.core.specs.inputs import resolve_processes
 from xyh.core.specs.shifts import (
@@ -257,6 +260,17 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
             )
             for dataset_spec in dataset_specs
         ]
+
+    # Split datasets with many files into chunks, unless they define their own
+    files_per_chunk = cfg["graph_processing"].get("files_per_chunk")
+    if files_per_chunk is not None and mode != "histogram":
+        logger.info(
+            "graph_processing.files_per_chunk only applies in histogram "
+            f"mode, ignoring it in {mode} mode."
+        )
+    dataset_specs = apply_default_files_per_chunk(
+        dataset_specs, files_per_chunk
+    )
 
     # Load the binning that overrides the one of the inventory, if configured
     binning_overrides = None

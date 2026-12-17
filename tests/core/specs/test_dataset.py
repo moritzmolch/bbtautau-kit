@@ -1,6 +1,7 @@
 """Unit tests for the creation of dataset specs from XRootD listings."""
 
 import logging
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ import pytest
 
 from xyh.core.specs import dataset as dataset_module
 from xyh.core.specs.dataset import (
+    apply_default_files_per_chunk,
     create_dataset_spec,
     create_dataset_specs,
     split_dataset_spec,
@@ -352,3 +354,50 @@ class TestSplitDatasetSpec:
             n=4, friends={"ff": _files(3, "ff")}, files_per_chunk=None
         )
         assert split_dataset_spec(spec) == [spec]
+
+
+class TestApplyDefaultFilesPerChunk:
+    def test_apply_default_files_per_chunk_none_returns_specs_unchanged(self):
+        specs = [_dataset_spec(files_per_chunk=None), _dataset_spec()]
+        assert apply_default_files_per_chunk(specs, None) == specs
+
+    def test_apply_default_files_per_chunk_sets_default_on_unset_spec(self):
+        (result,) = apply_default_files_per_chunk(
+            [_dataset_spec(files_per_chunk=None)], 4
+        )
+        assert result.files_per_chunk == 4
+
+    def test_apply_default_files_per_chunk_keeps_own_value(self):
+        (result,) = apply_default_files_per_chunk(
+            [_dataset_spec(files_per_chunk=7)], 4
+        )
+        assert result.files_per_chunk == 7
+
+    def test_apply_default_files_per_chunk_mixed_list_keeps_order(self):
+        specs = [
+            replace(_dataset_spec(files_per_chunk=None), dataset="a"),
+            replace(_dataset_spec(files_per_chunk=7), dataset="b"),
+            replace(_dataset_spec(files_per_chunk=None), dataset="c"),
+        ]
+        result = apply_default_files_per_chunk(specs, 4)
+        assert [(s.dataset, s.files_per_chunk) for s in result] == [
+            ("a", 4),
+            ("b", 7),
+            ("c", 4),
+        ]
+
+    def test_apply_default_files_per_chunk_does_not_mutate_input(self):
+        spec = _dataset_spec(files_per_chunk=None)
+        apply_default_files_per_chunk([spec], 4)
+        assert spec.files_per_chunk is None
+
+    @pytest.mark.parametrize(
+        "value",
+        [0, -1, True, 2.5, "3"],
+        ids=["zero", "negative", "bool", "float", "str"],
+    )
+    def test_apply_default_files_per_chunk_invalid_value_raises(self, value):
+        with pytest.raises(
+            ValueError, match="graph_processing.files_per_chunk"
+        ):
+            apply_default_files_per_chunk([_dataset_spec()], value)

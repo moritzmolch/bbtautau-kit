@@ -40,13 +40,65 @@ def _get_files_per_chunk(dataset_inst) -> int | None:
     if value is None:
         return None
 
-    # Booleans are integers in Python, but no sensible chunk sizes
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+    if not _is_valid_files_per_chunk(value):
         raise ValueError(
             f"Aux entry 'files_per_chunk' of dataset {dataset_inst.name} "
             f"must be a positive integer or None, got {value!r}."
         )
     return value
+
+
+def _is_valid_files_per_chunk(value) -> bool:
+    """Check that `value` is a positive integer number of files per chunk."""
+
+    # Booleans are integers in Python, but no sensible chunk sizes
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def apply_default_files_per_chunk(
+    dataset_specs: list[Dataset], files_per_chunk: int | None
+) -> list[Dataset]:
+    """
+    Set a default `files_per_chunk` on dataset specs that do not define one.
+
+    A `files_per_chunk` that a dataset defines itself (aux entry of the
+    dataset) takes precedence over the default.
+
+    Parameters
+    ----------
+    dataset_specs : list[Dataset]
+        The dataset specs.
+
+    files_per_chunk : int | None
+        The default maximum number of main files per chunk. `None` leaves the
+        specs unchanged.
+
+    Returns
+    -------
+    list[Dataset]
+        The dataset specs with the default applied.
+
+    Raises
+    ------
+    ValueError
+        If the default is neither `None` nor a positive integer.
+    """
+
+    if files_per_chunk is None:
+        return list(dataset_specs)
+
+    if not _is_valid_files_per_chunk(files_per_chunk):
+        raise ValueError(
+            "graph_processing.files_per_chunk must be a positive integer or "
+            f"null, got {files_per_chunk!r}."
+        )
+
+    return [
+        replace(spec, files_per_chunk=files_per_chunk)
+        if spec.files_per_chunk is None
+        else spec
+        for spec in dataset_specs
+    ]
 
 
 def _check_friend_alignment(files: dict[str, list[str]], name: str) -> None:

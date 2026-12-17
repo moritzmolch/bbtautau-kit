@@ -114,7 +114,9 @@ class Dataset(Spec):
     files_per_chunk : int | None
         Maximum number of main files per chunk. If set, the graph builder
         splits the dataset into chunks which are processed as independent
-        subgraphs. `None` disables chunking. Default: `None`.
+        subgraphs. Filled from the dataset aux entry `files_per_chunk`, or from
+        the global `graph_processing.files_per_chunk` default. `None` disables
+        chunking. Default: `None`.
 
     chunk : tuple[int, int] | None
         For a chunk of a split dataset, the index of the chunk and the total
