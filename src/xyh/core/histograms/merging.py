@@ -47,6 +47,50 @@ def _find_input_histogram(
     return index.get(key)
 
 
+def _shift_pair(variation: str) -> tuple[str, str]:
+    """Get the up and down variation names of a shifted variation."""
+    for direction in ("Up", "Down"):
+        if variation.endswith(direction):
+            name = variation.removesuffix(direction)
+            return f"{name}Up", f"{name}Down"
+    raise ValueError(f"Variation {variation} is not a shift")
+
+
+def _shift_exists(
+    index: dict[tuple[str, str, str, str, str, str, str], Any],
+    campaign: str,
+    channel: str,
+    category: str,
+    process: str,
+    datasets: list[str],
+    variable: str,
+    variation: str,
+) -> bool:
+    """
+    Check whether any dataset of a process has a histogram of a shift.
+
+    Both directions are checked, so that the up and down histograms of a
+    shift are either both written or both skipped. A process without any
+    shifted histogram is not affected by the shift: the shift is not in the
+    files of its datasets or changes none of their contexts.
+    """
+    return any(
+        _find_input_histogram(
+            index,
+            campaign,
+            channel,
+            category,
+            process,
+            dataset,
+            variable,
+            name,
+        )
+        is not None
+        for name in _shift_pair(variation)
+        for dataset in datasets
+    )
+
+
 def _get_input_histogram(
     index: dict[tuple[str, str, str, str, str, str, str], Any],
     campaign: str,
@@ -516,6 +560,20 @@ def _merge_pair(
 
                     # Shifted histograms exist for the configured variables
                     if is_shift and not variable_is_shifted:
+                        continue
+
+                    # Shifts that do not affect the process are not written,
+                    # so that the fit gets no shape entry for them
+                    if is_shift and not _shift_exists(
+                        histograms_index,
+                        campaign,
+                        channel,
+                        category,
+                        process_inst.name,
+                        datasets,
+                        variable,
+                        variation_name,
+                    ):
                         continue
 
                     # Get the histogram of the process

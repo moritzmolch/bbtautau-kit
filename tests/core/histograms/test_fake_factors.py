@@ -474,6 +474,7 @@ class TestRunFakeFactorHistogramsSystematics:
                 ("tt_proc", "ds_tt"),
             ):
                 contents[_key("tt", proc, ds, variable)] = (1.0,)
+        contents[_key("tt", "tt_proc", "ds_tt", "mass", f"{FF}-SUp")] = (2.0,)
         write_inputs(contents)
         _run(tmp_path, variables=["pt", "mass"], **kwargs)
         _, keys, _ = _read_output(tmp_path)
@@ -485,6 +486,25 @@ class TestRunFakeFactorHistogramsSystematics:
                 "c/tt/cat/jetfakes/jetfakes/mass__SDown",
             ]
         )
+
+    def test_run_shift_without_shifted_backgrounds_not_written(
+        self, tmp_path, patch_config, write_inputs, monkeypatch
+    ):
+        patch_config({"tt": _make_inventory("tt")})
+        kwargs = self._enable(monkeypatch)
+        write_inputs(
+            {
+                _key("tt", proc, ds, "pt"): (1.0,)
+                for proc, ds in (
+                    ("data_proc", "ds_data_1"),
+                    ("data_proc", "ds_data_2"),
+                    ("tt_proc", "ds_tt"),
+                )
+            }
+        )
+        _run(tmp_path, **kwargs)
+        _, keys, _ = _read_output(tmp_path)
+        assert keys == ["c/tt/cat/jetfakes/jetfakes/pt__nominal"]
 
     def test_run_enabled_without_systematics_fn_raises(
         self, tmp_path, patch_config, write_inputs

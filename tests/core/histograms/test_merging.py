@@ -653,6 +653,7 @@ class TestMergeHistogramsSystematics:
         for variable in ("pt", "mass"):
             for ds in ("ds1", "ds2"):
                 contents[_key("proc", ds, variable)] = [1.0]
+        contents[_key("proc", "ds1", "mass", "SUp")] = [2.0]
         _write_inputs(tmp_path, contents)
         out = _read(_run(tmp_path, variables=["pt", "mass"], **kwargs))
         # `pt` has no shifted histograms and gets no nominal replacement
@@ -681,33 +682,44 @@ class TestMergeHistogramsSystematics:
         assert out["c/tt/cat/jetfakes/pt__SUp"][2] == [6.0]
         assert out["c/tt/cat/jetfakes/pt__SDown"][2] == [3.0]
 
-    def test_jetfakes_without_shifted_histogram_use_nominal_and_warn_once(
-        self, tmp_path, setup, monkeypatch, datasets, caplog
+    def test_jetfakes_without_shifted_histogram_not_written(
+        self, tmp_path, setup, monkeypatch, datasets
     ):
         setup.inventories["tt"] = _inventory("tt", processes=("jetfakes",))
         datasets.clear()
         kwargs = self._enable(setup, monkeypatch)
+        _write_inputs(tmp_path, {_key("jetfakes", "jetfakes"): [4.0]})
+        out = _read(_run(tmp_path, **kwargs))
+        assert sorted(out) == ["c/tt/cat/jetfakes/pt__nominal"]
+
+    def test_shift_without_shifted_histograms_not_written(
+        self, tmp_path, setup, monkeypatch
+    ):
+        setup.inventories["tt"] = _inventory("tt")
+        kwargs = self._enable(setup, monkeypatch)
+        _write_inputs(
+            tmp_path,
+            {_key("proc", "ds1"): [1.0], _key("proc", "ds2"): [2.0]},
+        )
+        out = _read(_run(tmp_path, **kwargs))
+        assert sorted(out) == ["c/tt/cat/proc/pt__nominal"]
+
+    def test_shift_in_one_direction_writes_both_with_nominal_fallback(
+        self, tmp_path, setup, monkeypatch
+    ):
+        setup.inventories["tt"] = _inventory("tt")
+        kwargs = self._enable(setup, monkeypatch)
         _write_inputs(
             tmp_path,
             {
-                _key("jetfakes", "jetfakes"): [4.0],
-                _key("jetfakes", "jetfakes", variable="mass"): [7.0],
+                _key("proc", "ds1"): [1.0],
+                _key("proc", "ds2"): [2.0],
+                _key("proc", "ds1", variation="SUp"): [5.0],
             },
         )
-        with caplog.at_level("WARNING", logger=merging.logger.name):
-            _, output_file = _run_pair_in_process(
-                tmp_path,
-                monkeypatch,
-                variables=["pt", "mass"],
-                variable_names=["pt", "mass"],
-                **kwargs,
-            )
-        out = _read(output_file)
-        assert out["c/tt/cat/jetfakes/pt__SUp"][2] == [4.0]
-        assert out["c/tt/cat/jetfakes/mass__SDown"][2] == [7.0]
-        warnings = [r.getMessage() for r in caplog.records]
-        assert len([w for w in warnings if "shift SUp" in w]) == 1
-        assert len([w for w in warnings if "shift SDown" in w]) == 1
+        out = _read(_run(tmp_path, **kwargs))
+        assert out["c/tt/cat/proc/pt__SUp"][2] == [7.0]
+        assert out["c/tt/cat/proc/pt__SDown"][2] == [3.0]
 
     def test_enabled_without_systematics_fn_raises(self, tmp_path, setup):
         setup.inventories["tt"] = _inventory("tt")

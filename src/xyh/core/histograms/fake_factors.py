@@ -79,6 +79,44 @@ def _sum_domain(
     return add_histograms(to_sum)
 
 
+def _has_shifted_histograms(
+    histograms_index: dict[tuple[str, str, str, str, str], list[TH1Wrapper]],
+    campaign: str,
+    channel: str,
+    category: str,
+    variable: str,
+    datasets: list[tuple[str, str]],
+    shift: str,
+) -> bool:
+    """
+    Check whether any dataset of a domain has a fake factor histogram of a
+    shift in either direction.
+
+    Parameters
+    ----------
+    shift
+        The shift name with direction, e.g. `CMS_pileup_2024Up`.
+    """
+
+    name = shift.removesuffix("Up").removesuffix("Down")
+    for direction in ("Up", "Down"):
+        group = histograms_index.get(
+            (
+                campaign,
+                channel,
+                category,
+                variable,
+                f"{_FAKE_FACTORS}-{name}{direction}",
+            ),
+            [],
+        )
+        for process, dataset in datasets:
+            matches = filter_histograms(group, process=process, dataset=dataset)
+            if next(matches, None) is not None:
+                return True
+    return False
+
+
 def run_fake_factor_histograms(
     inventory_factory_fn_path: str,
     inventory_factory_kwargs: dict[str, Any],
@@ -312,6 +350,18 @@ def run_fake_factor_histograms(
                 if variable_is_shifted:
                     variations += shift_names
                 for variation in variations:
+                    # Shifts that change none of the backgrounds do not
+                    # affect the jet fakes and are not written
+                    if variation != "nominal" and not _has_shifted_histograms(
+                        histograms_index,
+                        campaign,
+                        channel,
+                        category,
+                        variable,
+                        domains["non_jetfakes"],
+                        variation,
+                    ):
+                        continue
                     hist_non_jetfakes = _sum_domain(
                         histograms_index,
                         campaign,
