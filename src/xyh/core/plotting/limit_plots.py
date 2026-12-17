@@ -53,6 +53,20 @@ OUTPUT_DIR = Path(
 )
 
 
+# Fixed range of the color scale of the 2D plots per decay mode. Larger
+# limits are drawn in the color of the upper end, which the colorbar marks
+# with an extension. Decay modes without an entry use the range of the limits.
+Z_RANGE_2D = {
+    "y2tau_h2b": (1.0e-4, 1.0e-1),
+}
+
+# Range of the y axis of the 1D plots per decay mode
+DEFAULT_Y_RANGE_1D = (1.0e-3, 5.0e-1)
+Y_RANGE_1D = {
+    "y2tau_h2b": (1.0e-4, 5.0e-1),
+}
+
+
 def load_limits(limits_file: Path):
     df = pd.read_csv(limits_file, delimiter=",", header=0)
     return df
@@ -103,6 +117,7 @@ def _plot_limit_2d(
     x,
     y,
     exp,
+    z_range=None,
 ):
     # Get unique values for x and y and x -> x_u (y -> y_u) index mapping
     x_u, y_u = np.unique(x), np.unique(y)
@@ -130,13 +145,27 @@ def _plot_limit_2d(
     z_mesh[x_i, y_i] = exp
     z_mesh = np.transpose(z_mesh)
 
-    # Set logarithmic z axis
-    min_exp, max_exp = (
-        np.floor(np.log10(np.min(exp))),
-        np.ceil(np.log10(np.max(exp))),
-    )
-    z_min, z_max = np.pow(10, min_exp), np.pow(10, max_exp)
+    # Set logarithmic z axis, either with the given range or rounded to the
+    # decades of the limits
+    if z_range is not None:
+        z_min, z_max = z_range
+    else:
+        min_exp, max_exp = (
+            np.floor(np.log10(np.min(exp))),
+            np.ceil(np.log10(np.max(exp))),
+        )
+        z_min, z_max = np.pow(10, min_exp), np.pow(10, max_exp)
     norm = LogNorm(vmin=z_min, vmax=z_max)
+
+    # Mark limits outside of the range by extensions of the colorbar
+    extend_min = z_range is not None and np.min(exp) < z_min
+    extend_max = z_range is not None
+    extend = {
+        (False, False): "neither",
+        (True, False): "min",
+        (False, True): "max",
+        (True, True): "both",
+    }[(extend_min, extend_max)]
 
     # Plot expected limit
     pm = ax.pcolormesh(
@@ -153,6 +182,7 @@ def _plot_limit_2d(
         pm,
         ax=ax,
         label=r"95% CL upper limit on $\sigma\mathcal{B}$ (pb)",
+        extend=extend,
     )
 
     return (
@@ -215,7 +245,7 @@ def plot_limits_for_constant_my(
 
     # Set logscale
     ax.set_yscale("log")
-    ax.set_ylim(1.0e-3, 5.0e-1)
+    ax.set_ylim(*Y_RANGE_1D.get(decay_mode, DEFAULT_Y_RANGE_1D))
 
     # Add legend
     ax.legend(fontsize="x-small")
@@ -267,7 +297,7 @@ def plot_limits_for_constant_mx(
 
     # Set logscale
     ax.set_yscale("log")
-    ax.set_ylim(1.0e-3, 5.0e-1)
+    ax.set_ylim(*Y_RANGE_1D.get(decay_mode, DEFAULT_Y_RANGE_1D))
 
     # Add legend
     ax.legend(fontsize="x-small")
@@ -300,6 +330,7 @@ def plot_limits(
         data_frame["m_x"],
         data_frame["m_y"],
         data_frame["exp"],
+        z_range=Z_RANGE_2D.get(decay_mode),
     )
 
     y_label = {
