@@ -6,12 +6,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from omegaconf import OmegaConf
 
 from xyh.core.specs import dataset as dataset_module
 from xyh.core.specs.dataset import (
     apply_default_files_per_chunk,
     create_dataset_spec,
     create_dataset_specs,
+    list_dataset_files,
+    select_friends,
     split_dataset_spec,
 )
 from xyh.core.specs.specs import Dataset
@@ -401,3 +404,215 @@ class TestApplyDefaultFilesPerChunk:
             ValueError, match="graph_processing.files_per_chunk"
         ):
             apply_default_files_per_chunk([_dataset_spec()], value)
+
+
+def _select(friends, channel="tt", campaign="camp", dataset="ds"):
+    return select_friends(
+        friends,
+        _campaign(name=campaign),
+        SimpleNamespace(name=channel),
+        _dataset(name=dataset),
+    )
+
+
+class TestSelectFriends:
+    def test_select_friends_empty_gives_empty_list(self):
+        assert _select([]) == []
+
+    def test_select_friends_plain_names_are_all_kept_in_order(self):
+        assert _select(["b", "a"]) == ["b", "a"]
+
+    def test_select_friends_dict_without_restrictions_gives_name(self):
+        assert _select([{"name": "ff"}]) == ["ff"]
+
+    def test_select_friends_mixed_keeps_configuration_order(self):
+        friends = ["a", {"name": "b", "channels": ["et"]}, {"name": "c"}, "d"]
+        assert _select(friends) == ["a", "c", "d"]
+
+    def test_select_friends_accepts_omegaconf_entries(self):
+        cfg = OmegaConf.create(
+            [{"name": "ff", "channels": ["tt"]}, "plain", {"name": "no"}]
+        )
+        cfg[2]["campaigns"] = ["other"]
+        assert _select(cfg) == ["ff", "plain"]
+
+    @pytest.mark.parametrize(
+        ("friend", "expected"),
+        [
+            ({"name": "ff", "channels": ["tt", "et"]}, ["ff"]),
+            ({"name": "ff", "channels": ["et"]}, []),
+            ({"name": "ff", "channels": []}, []),
+            ({"name": "ff", "campaigns": ["camp"]}, ["ff"]),
+            ({"name": "ff", "campaigns": ["other"]}, []),
+            ({"name": "ff", "exclude_datasets": ["^d"]}, []),
+            ({"name": "ff", "exclude_datasets": ["^x", "ds"]}, []),
+            ({"name": "ff", "exclude_datasets": ["^x"]}, ["ff"]),
+            ({"name": "ff", "exclude_datasets": ["s$"]}, ["ff"]),
+        ],
+        ids=[
+            "channel-in",
+            "channel-out",
+            "channel-empty-list",
+            "campaign-in",
+            "campaign-out",
+            "exclude-match",
+            "exclude-second-pattern",
+            "exclude-nomatch",
+            "exclude-anchored-at-start",
+        ],
+    )
+    def test_select_friends_restrictions(self, friend, expected):
+        assert _select([friend]) == expected
+
+    def test_select_friends_does_not_query_any_server(self, listings):
+        _select(["ff", {"name": "gg"}])
+        assert FakeFileSystem.queried == []
+
+
+def _list(
+    friends=(),
+    trees=None,
+    nicks=("nick",),
+    channel="tt",
+    campaign=None,
+    fs=None,
+):
+    return list_dataset_files(
+        fs or FakeFileSystem(SERVER),
+        campaign or _campaign(),
+        SimpleNamespace(name=channel),
+        _dataset(nicks=nicks),
+        SERVER,
+        BASE,
+        TAG,
+        list(friends),
+        trees=trees,
+    )
+
+
+def _names(files):
+    return [f.rsplit("/", 1)[1] for f in files]
+
+
+class TestListDatasetFiles:
+    def test_list_dataset_files_all_trees_are_complete(self, listings):
+        listings[_main_dir()] = ["a.root"]
+        listings[_friend_dir("ff")] = ["a.root"]
+        listing = _list(friends=["ff"])
+        assert list(listing.files) == ["main", "ff"]
+        assert listing.complete == {"ff": True, "main": True}
+
+    def test_list_dataset_files_main_keeps_server_order(self, listings):
+        listings[_main_dir()] = ["b.root", "a.root"]
+        assert _names(_list().files["main"]) == ["b.root", "a.root"]
+
+    def test_list_dataset_files_friend_files_are_sorted_per_nick(
+        self, listings
+    ):
+        listings[_main_dir("n1")] = ["a.root"]
+        listings[_main_dir("n2")] = ["a.root"]
+        listings[_friend_dir("ff", "n1")] = ["z.root", "y.root"]
+        listings[_friend_dir("ff", "n2")] = ["c.root", "b.root"]
+        listing = _list(friends=["ff"], nicks=("n1", "n2"))
+        assert _names(listing.files["ff"]) == [
+            "y.root",
+            "z.root",
+            "b.root",
+            "c.root",
+        ]
+
+    def test_list_dataset_files_urls_have_server_and_directory(self, listings):
+        listings[_main_dir()] = ["a.root"]
+        (url,) = _list().files["main"]
+        assert url == f"root://server.example//{_main_dir().lstrip('/')}/a.root"
+
+    def test_list_dataset_files_trees_limits_listing_to_given_friend(
+        self, listings
+    ):
+        listings[_main_dir()] = ["a.root"]
+        listings[_friend_dir("f1")] = ["a.root"]
+        listings[_friend_dir("f2")] = ["a.root"]
+        listing = _list(friends=["f1", "f2"], trees=["f2"])
+        assert list(listing.files) == ["f2"]
+        assert listing.complete == {"f2": True}
+        assert FakeFileSystem.queried == [_friend_dir("f2")]
+
+    def test_list_dataset_files_trees_with_main_skips_other_friends(
+        self, listings
+    ):
+        listings[_main_dir()] = ["a.root"]
+        listings[_friend_dir("f1")] = ["a.root"]
+        listing = _list(friends=["f1", "f2"], trees=["main", "f1"])
+        assert set(listing.files) == {"main", "f1"}
+        assert _friend_dir("f2") not in FakeFileSystem.queried
+
+    def test_list_dataset_files_unknown_tree_is_not_listed(self, listings):
+        listings[_main_dir()] = ["a.root"]
+        listing = _list(friends=["f1"], trees=["main", "other"])
+        assert set(listing.files) == {"main"}
+
+    def test_list_dataset_files_failed_main_nick_marks_all_incomplete(
+        self, listings
+    ):
+        listings[_main_dir("n2")] = ["b.root"]
+        listings[_friend_dir("ff", "n1")] = ["a.root"]
+        listings[_friend_dir("ff", "n2")] = ["b.root"]
+        listing = _list(friends=["ff"], nicks=("n1", "n2"))
+        assert listing.complete == {"ff": False, "main": False}
+        assert _names(listing.files["main"]) == ["b.root"]
+
+    def test_list_dataset_files_failed_main_nick_skips_its_friends(
+        self, listings
+    ):
+        listings[_main_dir("n2")] = ["b.root"]
+        listings[_friend_dir("ff", "n1")] = ["a.root"]
+        listings[_friend_dir("ff", "n2")] = ["b.root"]
+        listing = _list(friends=["ff"], nicks=("n1", "n2"))
+        assert _names(listing.files["ff"]) == ["b.root"]
+        assert _friend_dir("ff", "n1") not in FakeFileSystem.queried
+
+    def test_list_dataset_files_failed_friend_marks_only_that_friend(
+        self, listings
+    ):
+        listings[_main_dir()] = ["a.root"]
+        listings[_friend_dir("f2")] = ["a.root"]
+        listing = _list(friends=["f1", "f2"])
+        assert listing.complete == {"f1": False, "f2": True, "main": True}
+        assert set(listing.files) == {"main", "f2"}
+
+    def test_list_dataset_files_failed_friend_nick_keeps_other_nick_files(
+        self, listings
+    ):
+        listings[_main_dir("n1")] = ["a.root"]
+        listings[_main_dir("n2")] = ["b.root"]
+        listings[_friend_dir("ff", "n2")] = ["b.root"]
+        listing = _list(friends=["ff"], nicks=("n1", "n2"))
+        assert listing.complete["ff"] is False
+        assert _names(listing.files["ff"]) == ["b.root"]
+
+    def test_list_dataset_files_without_main_listing_friends_are_complete(
+        self, listings
+    ):
+        # The main tree is not queried, so its failures cannot be seen
+        listings[_friend_dir("ff")] = ["a.root"]
+        listing = _list(friends=["ff"], trees=["ff"])
+        assert listing.complete == {"ff": True}
+        assert _main_dir() not in FakeFileSystem.queried
+
+    def test_list_dataset_files_all_failing_gives_no_files(self, listings):
+        listing = _list(friends=["ff"])
+        assert listing.files == {}
+        assert listing.complete == {"ff": False, "main": False}
+
+    def test_list_dataset_files_failure_logs_warning(self, listings, caplog):
+        with caplog.at_level(logging.WARNING, logger=dataset_module.__name__):
+            _list()
+        assert "Failed to query main files for nick nick" in caplog.text
+
+    def test_list_dataset_files_equals_create_dataset_spec_files(
+        self, listings
+    ):
+        listings[_main_dir()] = ["b.root", "a.root", "x.txt"]
+        listings[_friend_dir("ff")] = ["2.root", "1.root"]
+        spec = _spec(friends=["ff"])
+        assert _list(friends=["ff"]).files == spec.files
