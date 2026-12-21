@@ -1,30 +1,45 @@
 """
 Helpers to access the specs of a shape production and the ntuples they refer to.
 
-The specs (``filters_and_weights.json.gz`` and ``graphs.json.gz``) of a shapes
-tag contain the selections, weights and ntuple file lists, so that scripts can
-reproduce the selection of the analysis outside of the graph processing.
+The specs of a shapes tag contain the selections, weights and ntuple file lists,
+so that scripts can reproduce the selection of the analysis outside of the graph
+processing. They are stored in one file per campaign and channel,
+``specs/filters_and_weights/<campaign>__<channel>.json.gz`` and
+``specs/graphs/<campaign>__<channel>.json.gz``. Productions of earlier versions
+have a single file for everything (``specs/filters_and_weights.json.gz`` and
+``specs/graphs.json.gz``), which is still read.
 """
 
 import gzip
 import json
+from typing import Any
 
 import ROOT
 
 from xyh import ROOT_DIR
 
 
-def load_specs(shapes_tag: str, name: str) -> list[dict]:
-    """Load one spec file (``filters_and_weights`` or ``graphs``) from the
-    shapes output tree.
+def load_specs(shapes_tag: str, name: str, campaign: str, channel: str) -> Any:
+    """Load one spec (``filters_and_weights`` or ``graphs``) of a campaign and
+    channel from the shapes output tree.
 
-    The files are stored as gzipped JSON under ``data/output/<shapes_tag>/specs``.
+    The file ``data/output/<shapes_tag>/specs/<name>/<campaign>__<channel>.json.gz``
+    is read. Productions of earlier versions are supported by falling back to
+    the single file ``data/output/<shapes_tag>/specs/<name>.json.gz``, which
+    contains all campaigns and channels.
     """
-    spec_file = (
-        ROOT_DIR / "data" / "output" / shapes_tag / "specs" / f"{name}.json.gz"
-    )
-    if not spec_file.exists():
-        raise ValueError(f"Spec file '{spec_file}' does not exist.")
+    specs_dir = ROOT_DIR / "data" / "output" / shapes_tag / "specs"
+    channel_file = specs_dir / name / f"{campaign}__{channel}.json.gz"
+    single_file = specs_dir / f"{name}.json.gz"
+    if channel_file.exists():
+        spec_file = channel_file
+    elif single_file.exists():
+        spec_file = single_file
+    else:
+        raise ValueError(
+            f"Spec file '{channel_file}' (or the single file '{single_file}' "
+            "of earlier productions) does not exist."
+        )
     with gzip.open(spec_file, "rt") as f:
         return json.load(f)
 
@@ -56,7 +71,7 @@ def get_filters_and_weights(
             f"No filters/weights spec found for campaign '{campaign}', "
             f"channel '{channel}', category '{category}', processes "
             f"{processes}. Check that these names match an entry in "
-            "filters_and_weights.json.gz."
+            "the filters and weights specs."
         )
     return specs
 
@@ -107,7 +122,7 @@ def get_input_files(
             return files
     raise ValueError(
         f"No input files found for campaign '{campaign}', channel '{channel}', "
-        f"dataset '{dataset}' in graphs.json.gz."
+        f"dataset '{dataset}' in the graph specs."
     )
 
 
