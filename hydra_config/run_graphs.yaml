@@ -32,6 +32,7 @@ profiling:
   memory: true        # Memory usage / peak RSS tracking
 
 # Explicitly define input and output files
+ntuple_index_dir: ${artifacts.ntuple_index_dir}
 dataset_specs_file: ${artifacts.dataset_specs_file}
 binning_specs_file: ${artifacts.binning_specs_file}
 filters_and_weights_specs_file: ${artifacts.filters_and_weights_specs_file}

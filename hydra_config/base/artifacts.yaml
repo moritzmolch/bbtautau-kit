@@ -1,5 +1,9 @@
 # Artifact paths
 
+# Discovered ntuple files and shifted columns, one file per ntuple tag,
+# campaign and channel
+ntuple_index_dir: data/ntuple_index
+
 # Graph specs
 dataset_specs_file: data/output/${tags.shapes_tag}/specs/datasets.json.gz
 filters_and_weights_specs_file: data/output/${tags.shapes_tag}/specs/filters_and_weights.json.gz

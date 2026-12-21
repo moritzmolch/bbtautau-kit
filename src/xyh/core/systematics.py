@@ -300,7 +300,7 @@ def column_map_of_shift(
 
     shift_columns : Mapping[str, frozenset[str]] | None
         For every shift with direction the nominal quantities that have a
-        shifted branch, see `xyh.core.specs.shifts.query_shift_columns`.
+        shifted branch, see `xyh.core.specs.ntuple_index.discover_ntuples`.
         `None` or a missing shift gives an empty mapping.
 
     Returns

@@ -16,7 +16,6 @@ from xyh.config.systematics import SystematicsConfig
 from xyh.core.binning import load_binning_overrides
 from xyh.core.cli import hydra_cli
 from xyh.core.config import load_inventory
-from xyh.core.config.util import gen_dataset_insts
 from xyh.core.graph.builder import (
     build_binning_graph,
     build_histograms_graph,
@@ -26,16 +25,11 @@ from xyh.core.graph.executor import execute
 from xyh.core.graph.serialization import graphs_to_specs, histogram_keys
 from xyh.core.io import dump_json
 from xyh.core.specs.binning import create_binning_specs
-from xyh.core.specs.dataset import (
-    apply_default_files_per_chunk,
-    create_dataset_specs,
-)
+from xyh.core.specs.dataset import apply_default_files_per_chunk
 from xyh.core.specs.filters_and_weights import create_filters_and_weights_specs
 from xyh.core.specs.inputs import resolve_processes
-from xyh.core.specs.shifts import (
-    query_shift_columns,
-    shift_columns_to_json,
-)
+from xyh.core.specs.ntuple_index import discover_ntuples
+from xyh.core.specs.shifts import shift_columns_to_json
 from xyh.core.specs.specs import Context, FiltersAndWeights
 from xyh.core.specs.storage import SpecsStorage
 
@@ -94,36 +88,6 @@ def _get_systematics_config(cfg: DictConfig, mode: str) -> SystematicsConfig:
         )
         return replace(systematics_cfg, enabled=False)
     return systematics_cfg
-
-
-def _get_data_dataset_names(cfg: DictConfig) -> set[str]:
-    """
-    Get the names of the data datasets of the inventory.
-
-    Parameters
-    ----------
-    cfg : DictConfig
-        The composed hydra configuration.
-
-    Returns
-    -------
-    set[str]
-        The names of the datasets that are data.
-    """
-
-    names = set()
-    for campaign, channel in itertools.product(
-        cfg["inventory"]["campaigns"],
-        cfg["inventory"]["channels"],
-    ):
-        inventory = load_inventory(
-            cfg["inventory"]["factory_fn"],
-            campaign,
-            channel,
-            **cfg["inventory"]["factory_fn_kwargs"],
-        )
-        names.update(d.name for d in gen_dataset_insts(inventory) if d.is_data)
-    return names
 
 
 def _warn_unshifted_variables(
@@ -231,21 +195,36 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
 
     wall_start = time()
 
-    # Create the dataset specs
-    dataset_specs = create_dataset_specs(
+    # Graph processing mode and whether the binning is derived in this run
+    mode = cfg["graph_processing"]["mode"]
+    is_binning = mode == "binning"
+
+    # Discover the ntuple files, and the shifted columns of the datasets if
+    # systematics are produced (data has no shifts). Results of earlier runs
+    # are taken from the ntuple index.
+    systematics_cfg = _get_systematics_config(cfg, mode)
+    ntuples_cfg = cfg["ntuples"]
+    discovery = discover_ntuples(
         inventory_factory_fn_path=cfg["inventory"]["factory_fn"],
         inventory_factory_kwargs=cfg["inventory"]["factory_fn_kwargs"],
         campaigns=cfg["inventory"]["campaigns"],
         channels=cfg["inventory"]["channels"],
-        xrootd_server=cfg["ntuples"]["xrootd_server"],
-        ntuple_base_dir=Path(cfg["ntuples"]["base_dir"]),
+        xrootd_server=ntuples_cfg["xrootd_server"],
+        ntuple_base_dir=Path(ntuples_cfg["base_dir"]),
         ntuple_tag=cfg["tags"]["ntuple_tag"],
-        ntuple_friends=cfg["ntuples"]["friends"],
+        ntuple_friends=ntuples_cfg["friends"],
+        index_dir=Path(cfg.get("ntuple_index_dir", "data/ntuple_index")),
+        query_shifts=systematics_cfg.enabled,
+        refresh=bool(ntuples_cfg.get("refresh_index", False)),
+        num_workers=cfg["graph_processing"]["num_workers"],
     )
-
-    # Graph processing mode and whether the binning is derived in this run
-    mode = cfg["graph_processing"]["mode"]
-    is_binning = mode == "binning"
+    dataset_specs = discovery.dataset_specs
+    shift_columns = discovery.shift_columns
+    if shift_columns is not None:
+        dump_json(
+            shift_columns_to_json(shift_columns),
+            Path(cfg["shift_columns_file"]),
+        )
 
     # In binning mode, optionally limit the ntuple files per dataset
     n_files = cfg["binning"].get("n_files") if is_binning else None
@@ -293,20 +272,6 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
         ),
         binning_overrides=binning_overrides,
     )
-
-    # Query the shifted columns of the datasets, if systematics are produced.
-    # Data has no shifts.
-    systematics_cfg = _get_systematics_config(cfg, mode)
-    shift_columns = None
-    if systematics_cfg.enabled:
-        shift_columns = query_shift_columns(
-            dataset_specs,
-            skip_datasets=_get_data_dataset_names(cfg),
-        )
-        dump_json(
-            shift_columns_to_json(shift_columns),
-            Path(cfg["shift_columns_file"]),
-        )
 
     # Create the filter and weight specs
     filters_and_weights_specs = create_filters_and_weights_specs(

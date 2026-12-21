@@ -1,6 +1,9 @@
 # NTuple location and friends to include
 xrootd_server: "root://cmsdcache-kit-disk.gridka.de:1094"
 base_dir: "/store/user/mmolch/CROWN/ntuples"
+# Query all ntuple files and shifted columns needed by a run again instead of
+# using the stored index, e.g. after the ntuples under a tag changed
+refresh_index: false
 friends:
 - name: "fake-factors-2026-11-13"
   channels: ["et", "mt", "tt"]

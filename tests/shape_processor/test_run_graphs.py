@@ -287,7 +287,11 @@ def mocks(monkeypatch):
         derive_binning=MagicMock(name="derive_binning"),
         load_binning_overrides=MagicMock(return_value="overrides"),
     )
-    m.create_dataset_specs = MagicMock(return_value=m.dataset_specs)
+    m.discover_ntuples = MagicMock(
+        return_value=SimpleNamespace(
+            dataset_specs=m.dataset_specs, shift_columns=None
+        )
+    )
     m.create_binning_specs = MagicMock(return_value=m.binning_specs)
     m.create_faw_specs = MagicMock(return_value=m.faw_specs)
     variable = SimpleNamespace(name="pt", x_title="p_T")
@@ -306,9 +310,7 @@ def mocks(monkeypatch):
     monkeypatch.setattr(run_graphs, "build_binning_graph", m.build_binning)
     monkeypatch.setattr(run_graphs, "graphs_to_specs", m.graphs_to_specs)
     monkeypatch.setattr(run_graphs, "histogram_keys", m.histogram_keys)
-    monkeypatch.setattr(
-        run_graphs, "create_dataset_specs", m.create_dataset_specs
-    )
+    monkeypatch.setattr(run_graphs, "discover_ntuples", m.discover_ntuples)
     monkeypatch.setattr(
         run_graphs, "create_binning_specs", m.create_binning_specs
     )
@@ -335,7 +337,7 @@ def _dumped(mocks):
 class TestRunHistogramMode:
     def test_specs_are_created_from_config(self, mocks):
         _run(*make_cfg())
-        mocks.create_dataset_specs.assert_called_once_with(
+        mocks.discover_ntuples.assert_called_once_with(
             inventory_factory_fn_path="pkg:inv",
             inventory_factory_kwargs={"opt": 1},
             campaigns=["c"],
@@ -344,6 +346,10 @@ class TestRunHistogramMode:
             ntuple_base_dir=Path("/store"),
             ntuple_tag="ntag",
             ntuple_friends=["ff"],
+            index_dir=Path("data/ntuple_index"),
+            query_shifts=False,
+            refresh=False,
+            num_workers=3,
         )
         kwargs = mocks.create_binning_specs.call_args.kwargs
         assert kwargs["variables"] == ["pt", "eta"]

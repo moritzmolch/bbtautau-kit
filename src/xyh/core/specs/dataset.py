@@ -2,7 +2,8 @@ import itertools
 import logging
 import os
 import re
-from dataclasses import replace
+from collections.abc import Collection, Iterable, Iterator
+from dataclasses import dataclass, replace
 from typing import Any
 
 from omegaconf import DictConfig
@@ -190,6 +191,229 @@ def split_dataset_spec(dataset_spec: Dataset) -> list[Dataset]:
     ]
 
 
+@dataclass
+class DatasetListing:
+    """
+    Result of listing the ntuple files of a dataset.
+
+    Attributes
+    ----------
+    files : dict[str, list[str]]
+        The file lists of the trees found, `main` first and then the friends.
+        A tree is present as soon as one nick could be listed.
+
+    complete : dict[str, bool]
+        For each queried tree whether the listing of all nicks succeeded.
+    """
+
+    files: dict[str, list[str]]
+    complete: dict[str, bool]
+
+
+def select_friends(
+    ntuple_friends: Iterable[str | dict[str, Any]],
+    campaign_inst,
+    channel_inst,
+    dataset_inst,
+) -> list[str]:
+    """
+    Select the friends that apply to a dataset.
+
+    Friends given as dictionaries can be restricted to campaigns and channels
+    and can exclude datasets by regular expressions that must match the
+    beginning of the dataset name.
+
+    Parameters
+    ----------
+    ntuple_friends : Iterable[str | dict[str, Any]]
+        The friends of the configuration.
+
+    campaign_inst : order.Campaign
+        The campaign instance.
+
+    channel_inst : order.Channel
+        The channel instance.
+
+    dataset_inst : order.Dataset
+        The dataset instance.
+
+    Returns
+    -------
+    list[str]
+        The names of the selected friends in the order of the configuration.
+    """
+
+    selected = []
+    for friend in ntuple_friends:
+        # Plain names have no restrictions
+        if not isinstance(friend, (dict, DictConfig)):
+            selected.append(friend)
+            continue
+
+        name = friend.get("name")
+        channels = friend.get("channels", None)
+        campaigns = friend.get("campaigns", None)
+        exclude_datasets = friend.get("exclude_datasets", [])
+        if channels is not None and channel_inst.name not in channels:
+            logger.debug(
+                f"Skipping friend {name} for channel {channel_inst.name}"
+            )
+            continue
+        if campaigns is not None and campaign_inst.name not in campaigns:
+            logger.debug(
+                f"Skipping friend {name} for campaign {campaign_inst.name}"
+            )
+            continue
+        if any(re.match(p, dataset_inst.name) for p in exclude_datasets):
+            logger.debug(
+                f"Skipping friend {name} for dataset {dataset_inst.name}"
+            )
+            continue
+        selected.append(name)
+    return selected
+
+
+def _list_root_files(fs, directory, xrootd_server: str):
+    """
+    List the ROOT files of a directory as XRootD URLs.
+
+    Returns the status and the URLs, which are `None` if the listing failed.
+    """
+
+    status, listing = fs.dirlist(str(directory), timeout=30)
+    if not status.ok:
+        return status, None
+    return status, [
+        xrootd_server.rstrip("/")
+        + "//"
+        + str(directory / item.name).lstrip("/")
+        for item in listing or []
+        if item.name.endswith(".root")
+    ]
+
+
+def list_dataset_files(
+    fs,
+    campaign_inst,
+    channel_inst,
+    dataset_inst,
+    xrootd_server,
+    ntuple_base_dir,
+    ntuple_tag,
+    friends: list[str],
+    trees: Collection[str] | None = None,
+) -> DatasetListing:
+    """
+    List the main and friend files of a dataset, nick by nick.
+
+    The file lists of all nicks are concatenated in the order of the nicks.
+    The main files keep the order of the server, the files of a friend are
+    sorted per nick. A nick whose main listing fails is skipped together with
+    its friends. Failures are logged as warnings.
+
+    Parameters
+    ----------
+    fs : XRootD.client.FileSystem
+        The file system of the server.
+
+    campaign_inst : order.Campaign
+        The campaign instance.
+
+    channel_inst : order.Channel
+        The channel instance.
+
+    dataset_inst : order.Dataset
+        The dataset instance.
+
+    xrootd_server : str
+        The XRootD server URL.
+
+    ntuple_base_dir : Path
+        The base directory of the ntuples on the server.
+
+    ntuple_tag : str
+        The ntuple tag.
+
+    friends : list[str]
+        The names of the friends that apply to the dataset, see
+        `select_friends`.
+
+    trees : Collection[str] | None
+        The trees to list (`main` or friend names). `None` lists all. If
+        `main` is not listed, its listing is assumed to be complete for all
+        nicks.
+
+    Returns
+    -------
+    DatasetListing
+        The file lists and whether the listing of each tree is complete.
+    """
+
+    campaign_short = f"{campaign_inst.x.year}{campaign_inst.x.postfix or ''}"
+    query_main = trees is None or "main" in trees
+    query_friends = [f for f in friends if trees is None or f in trees]
+
+    files: dict[str, list[str]] = {}
+    complete = dict.fromkeys(query_friends, True)
+    if query_main:
+        complete["main"] = True
+
+    for nick in dataset_inst.x.nicks:
+        logger.debug(f"Query files for nick {nick}")
+
+        # Query main files
+        main_dir = (
+            ntuple_base_dir
+            / ntuple_tag
+            / "CROWNRun"
+            / campaign_short
+            / nick
+            / channel_inst.name
+        )
+        if query_main:
+            logger.debug(f"Query main files in directory {main_dir}")
+            status, main_files = _list_root_files(fs, main_dir, xrootd_server)
+            if main_files is None:
+                logger.warning(
+                    f"Failed to query main files for nick {nick} in dataset "
+                    f"{dataset_inst.name} of channel {channel_inst.name} and "
+                    f"campaign {campaign_inst.name}: {status}"
+                )
+                # The friends of this nick are skipped as well
+                complete = dict.fromkeys(complete, False)
+                continue
+            files.setdefault("main", []).extend(main_files)
+
+        # Query friend files
+        for friend in query_friends:
+            friend_dir = (
+                ntuple_base_dir
+                / ntuple_tag
+                / "CROWNFriend"
+                / friend
+                / campaign_short
+                / nick
+                / channel_inst.name
+            )
+            status, friend_files = _list_root_files(
+                fs, friend_dir, xrootd_server
+            )
+            if friend_files is None:
+                logger.warning(
+                    f"Failed to query friend files for nick {nick}, friend "
+                    f"tag {friend} in dataset {dataset_inst.name} of channel "
+                    f"{channel_inst.name} and campaign {campaign_inst.name}: "
+                    f"{status}"
+                )
+                complete[friend] = False
+                continue
+
+            # Add friend to list of friends
+            files.setdefault(friend, []).extend(sorted(friend_files))
+
+    return DatasetListing(files=files, complete=complete)
+
+
 def create_dataset_spec(
     campaign_inst,
     channel_inst,
@@ -201,125 +425,31 @@ def create_dataset_spec(
 ) -> Dataset:
     logger.debug(f"Create dataset spec {dataset_inst.name}")
 
-    # Get the campaign's short handle
-    campaign_short = f"{campaign_inst.x.year}{campaign_inst.x.postfix or ''}"
-
-    # Create the XRootD file system
-    fs = FileSystem(xrootd_server)
-
     # Map tree types ('main' for main ntuple, friend key for friends) to the
-    # corresponding lists of files. The file lists should be sorted
-    # alphabetically to ensure that the correct files are linked together when
-    # attaching friends to the main tree.
-    files: dict[str, list[str]] = {}
+    # corresponding lists of files
+    listing = list_dataset_files(
+        FileSystem(xrootd_server),
+        campaign_inst,
+        channel_inst,
+        dataset_inst,
+        xrootd_server,
+        ntuple_base_dir,
+        ntuple_tag,
+        select_friends(
+            ntuple_friends, campaign_inst, channel_inst, dataset_inst
+        ),
+    )
 
-    # Iterate through all nicks of the dataset and concatenate file lists
-    for nick in dataset_inst.x.nicks:
-        logger.debug(f"Query files for nick {nick}")
+    return make_dataset_spec(
+        campaign_inst, channel_inst, dataset_inst, listing.files
+    )
 
-        # Query main files
-        main_files_channel_dir = (
-            ntuple_base_dir
-            / ntuple_tag
-            / "CROWNRun"
-            / campaign_short
-            / nick
-            / channel_inst.name
-        )
-        logger.debug(f"Query main files in directory {main_files_channel_dir}")
-        status, listing = fs.dirlist(str(main_files_channel_dir), timeout=30)
-        if not status.ok:
-            logger.warning(
-                f"Failed to query main files for nick {nick} in dataset "
-                f"{dataset_inst.name} of channel {channel_inst.name} and "
-                f"campaign {campaign_inst.name}: {status}"
-            )
-            continue
 
-        # Iterate through the listing
-        _files = []
-        for item in listing or []:
-            if item.name.endswith(".root"):
-                _files.append(
-                    xrootd_server.rstrip("/")
-                    + "//"
-                    + str(main_files_channel_dir / item.name).lstrip("/")
-                )
+def make_dataset_spec(
+    campaign_inst, channel_inst, dataset_inst, files: dict[str, list[str]]
+) -> Dataset:
+    """Create the dataset spec of a dataset instance from its file lists."""
 
-        # Extend main file list with files from this nick
-        files.setdefault("main", []).extend(_files)
-
-        # Query friend files
-        for friend in ntuple_friends:
-            # Check if the friend is a dict with a name and channels
-            if isinstance(friend, (dict, DictConfig)):
-                friend_name = friend.get("name")
-                friend_campaigns = friend.get("campaigns", None)
-                friend_channels = friend.get("channels", None)
-                friend_exclude_datasets = friend.get("exclude_datasets", [])
-                skip_friend = False
-                if (
-                    friend_channels is not None
-                    and channel_inst.name not in friend_channels
-                ):
-                    logger.debug(
-                        f"Skipping friend {friend_name} for channel {channel_inst.name}"
-                    )
-                    skip_friend = True
-                if (
-                    friend_campaigns is not None
-                    and campaign_inst.name not in friend_campaigns
-                ):
-                    logger.debug(
-                        f"Skipping friend {friend_name} for campaign {campaign_inst.name}"
-                    )
-                    skip_friend = True
-                for exclude_dataset in friend_exclude_datasets:
-                    if re.match(exclude_dataset, dataset_inst.name):
-                        logger.debug(
-                            f"Skipping friend {friend_name} for dataset {dataset_inst.name}"
-                        )
-                        skip_friend = True
-                        break
-                if skip_friend:
-                    continue
-                friend = friend_name
-
-            friend_files_channel_dir = (
-                ntuple_base_dir
-                / ntuple_tag
-                / "CROWNFriend"
-                / friend
-                / campaign_short
-                / nick
-                / channel_inst.name
-            )
-            status, listing = fs.dirlist(
-                str(friend_files_channel_dir),
-                timeout=30,
-            )
-            if not status.ok:
-                logger.warning(
-                    f"Failed to query friend files for nick {nick}, friend tag {friend} in dataset "
-                    f"{dataset_inst.name} of channel {channel_inst.name} and "
-                    f"campaign {campaign_inst.name}: {status}"
-                )
-                continue
-
-            _files = []
-            for item in listing or []:
-                if item.name.endswith(".root"):
-                    _files.append(
-                        xrootd_server.rstrip("/")
-                        + "//"
-                        + str(friend_files_channel_dir / item.name).lstrip("/")
-                    )
-            _files.sort()
-
-            # Add friend to list of friends
-            files.setdefault(friend, []).extend(_files)
-
-    # Create the dataset specs
     dataset_spec = Dataset(
         campaign=campaign_inst.name,
         channel=channel_inst.name,
@@ -330,6 +460,23 @@ def create_dataset_spec(
     logger.debug(f"Created ntuple spec {dataset_spec}")
 
     return dataset_spec
+
+
+def iter_inventories(
+    inventory_factory_fn_path: str,
+    inventory_factory_kwargs: dict[str, Any],
+    campaigns: list[str],
+    channels: list[str],
+) -> Iterator[Any]:
+    """Load the inventory of each campaign and channel combination."""
+
+    for campaign, channel in itertools.product(campaigns, channels):
+        yield load_inventory(
+            inventory_factory_fn_path,
+            campaign,
+            channel,
+            **inventory_factory_kwargs,
+        )
 
 
 def create_dataset_specs(
@@ -345,17 +492,13 @@ def create_dataset_specs(
     # List of dataset specs
     dataset_specs = []
 
-    for campaign, channel in itertools.product(campaigns, channels):
-        # Load the analysis inventory for this campaign and channel
-        inventory = load_inventory(
-            inventory_factory_fn_path,
-            campaign,
-            channel,
-            **inventory_factory_kwargs,
-        )
-
-        # Get the campaign and channel instances, and load the process-datasets
-        # map
+    for inventory in iter_inventories(
+        inventory_factory_fn_path,
+        inventory_factory_kwargs,
+        campaigns,
+        channels,
+    ):
+        # Get the campaign and channel instances
         campaign_inst = inventory.campaign
         channel_inst = inventory.channel
 

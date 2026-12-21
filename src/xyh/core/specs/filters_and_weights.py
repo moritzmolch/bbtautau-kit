@@ -338,7 +338,7 @@ def create_filters_and_weights_specs(
         channel. Required if systematics are enabled.
 
     shift_columns : Mapping[DatasetKey, ShiftColumns] | None
-        The shifted quantities of the datasets, see `query_shift_columns`.
+        The shifted quantities of the datasets, see `discover_ntuples`.
 
     binning_specs : Sequence[Binning] | None
         The binning specs, whose variable expressions count for the decision

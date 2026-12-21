@@ -1,0 +1,18 @@
+# Fill the ntuple index (files and shifted columns) of the inventory:
+#   python3 -m xyh.shape_processor.discover_ntuples [overrides]
+# Load base parameters as default
+defaults:
+- base/global
+- base/artifacts@artifacts
+- base/ntuples@ntuples
+- base/tags@tags
+- base/systematics@systematics
+- inventory: default
+- _self_
+
+# Number of threads for directory listings and of processes for reading files
+graph_processing:
+  num_workers: 8
+
+# Explicitly define input and output files
+ntuple_index_dir: ${artifacts.ntuple_index_dir}
