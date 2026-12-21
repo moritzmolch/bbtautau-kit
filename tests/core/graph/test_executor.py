@@ -1,6 +1,7 @@
 import contextlib
 import time
 from concurrent.futures import Future
+from dataclasses import dataclass
 from unittest.mock import MagicMock
 
 import pytest
@@ -291,101 +292,79 @@ class TestInitWorkerMt:
         root_mock.EnableImplicitMT.assert_called_once_with(4)
 
 
-class TestGraphCost:
-    def test_graph_cost_is_files_times_leaves(
-        self, make_node, make_dataset, make_histogram
-    ):
-        root = Node(
-            operation="input_files",
-            data=make_dataset(files={"main": ["a", "b", "c"]}),
-        )
-        leaves = [
-            Node(
-                operation="histogram",
-                data=make_histogram(variable=v),
-                parents=(root,),
-            )
-            for v in ("x", "y")
-        ]
-        graph = builder.build_graph_from_leaf_nodes(leaves)
-        assert executor._graph_cost(graph) == 6
+@dataclass(frozen=True)
+class FakeJob:
+    name: str
+    cost: int = 1
 
-    def test_graph_cost_without_leaves_counts_one_leaf(self, make_node):
-        graph = builder.build_graph_from_leaf_nodes([make_node("root")])
-        assert executor._graph_cost(graph) == 1
+    @property
+    def label(self) -> str:
+        return f"job {self.name}"
 
 
 class TestExecute:
-    @pytest.fixture
-    def calls(self, monkeypatch):
-        calls = []
+    def test_execute_no_jobs_returns_empty_list(self):
+        assert executor.execute([], lambda job: job) == []
 
-        def fake_get_operation_fn(node):
-            def op(n, input_artifacts):
-                calls.append(n)
-                return Artifacts(hash=n.hash)
+    def test_execute_sequential_runs_most_expensive_job_first(self):
+        jobs = [FakeJob("small", 1), FakeJob("big", 5), FakeJob("mid", 3)]
+        order = []
 
-            return op
+        def run(job):
+            order.append(job.name)
 
-        monkeypatch.setattr(executor, "get_operation_fn", fake_get_operation_fn)
-        return calls
+        executor.execute(jobs, run)
+        assert order == ["big", "mid", "small"]
 
-    def test_execute_all_outputs_present_runs_no_operation(
-        self, calls, make_node, tmp_path
-    ):
-        root = make_node("root")
-        leaf = make_node(
-            "leaf", (root,), out_path=tmp_path / "leaf.root", exists=True
+    def test_execute_equal_costs_keep_the_given_order(self):
+        jobs = [FakeJob(n) for n in "abc"]
+        results = executor.execute(jobs, lambda job: job.name)
+        assert results == ["a", "b", "c"]
+
+    def test_execute_calls_on_result_with_job_and_result(self):
+        seen = []
+        executor.execute(
+            [FakeJob("a")],
+            lambda job: job.name.upper(),
+            on_result=lambda job, result: seen.append((job.name, result)),
         )
-        graph = builder.build_graph_from_leaf_nodes([leaf])
-        assert executor.execute([graph]) == []
-        assert calls == []
+        assert seen == [("a", "A")]
 
-    def test_execute_runs_only_required_nodes(self, calls, make_node, tmp_path):
-        root = make_node("root")
-        done = make_node(
-            "done", (root,), out_path=tmp_path / "d.root", exists=True
+    def test_execute_failing_job_raises_in_this_process(self):
+        def run(job):
+            raise RuntimeError("boom")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            executor.execute([FakeJob("a")], run)
+
+    def test_execute_logs_progress_per_job(self, caplog):
+        with caplog.at_level("INFO", logger=executor.__name__):
+            executor.execute([FakeJob("a"), FakeJob("b")], lambda job: None)
+        assert "Completed job 1/2: job a" in caplog.text
+        assert "Completed job 2/2: job b" in caplog.text
+
+    def test_execute_sequential_enables_and_disables_mt_once(self, monkeypatch):
+        root_mock = MagicMock()
+        monkeypatch.setattr(executor, "ROOT", root_mock)
+        executor.execute(
+            [FakeJob("a"), FakeJob("b")], lambda job: None, num_threads=3
         )
-        todo = make_node("todo", (root,), out_path=tmp_path / "t.root")
-        graph = builder.build_graph_from_leaf_nodes([done, todo])
-        result = executor.execute([graph])
-        assert calls == [root, todo]
-        assert [p["n_nodes"] for p in result] == [2]
+        root_mock.EnableImplicitMT.assert_called_once_with(3)
+        root_mock.DisableImplicitMT.assert_called_once_with()
 
-    def test_execute_returns_one_profile_per_graph(self, calls, make_node):
-        g1 = builder.build_graph_from_leaf_nodes(
-            [make_node("l1", (make_node("r1"),))]
-        )
-        g2 = builder.build_graph_from_leaf_nodes(
-            [make_node("l2", (make_node("r2"),))]
-        )
-        result = executor.execute([g1, g2])
-        assert len(result) == 2
-        assert all(isinstance(p, dict) for p in result)
+    def test_execute_sequential_disables_mt_after_failure(self, monkeypatch):
+        root_mock = MagicMock()
+        monkeypatch.setattr(executor, "ROOT", root_mock)
 
-    def test_execute_no_graphs_returns_empty_list(self, calls):
-        assert executor.execute([]) == []
+        def run(job):
+            raise RuntimeError("boom")
 
-    def test_execute_empty_graph_returns_empty_list(self, calls):
-        assert executor.execute([DiGraph()]) == []
-        assert calls == []
+        with pytest.raises(RuntimeError):
+            executor.execute([FakeJob("a")], run, num_threads=2)
+        root_mock.DisableImplicitMT.assert_called_once_with()
 
 
 class TestExecuteParallel:
-    @pytest.fixture
-    def calls(self, monkeypatch):
-        calls = []
-
-        def fake_get_operation_fn(node):
-            def op(n, input_artifacts):
-                calls.append(n)
-                return Artifacts(hash=n.hash)
-
-            return op
-
-        monkeypatch.setattr(executor, "get_operation_fn", fake_get_operation_fn)
-        return calls
-
     @pytest.fixture
     def pool(self, monkeypatch):
         """Replace the process pool by an in-process fake pool."""
@@ -394,7 +373,10 @@ class TestExecuteParallel:
 
         def submit(fn, *args, **kwargs):
             future = Future()
-            future.set_result(fn(*args, **kwargs))
+            try:
+                future.set_result(fn(*args, **kwargs))
+            except Exception as error:
+                future.set_exception(error)
             return future
 
         pool.submit.side_effect = submit
@@ -408,142 +390,70 @@ class TestExecuteParallel:
         pool.pool_kwargs = pool_kwargs
         return pool
 
-    @pytest.fixture
-    def two_graphs(self, make_node):
-        l1 = make_node("l1", (make_node("r1"),))
-        l2 = make_node("l2", (make_node("r2"),))
-        graphs = [
-            builder.build_graph_from_leaf_nodes([l1]),
-            builder.build_graph_from_leaf_nodes([l2]),
-        ]
-        return graphs, [l1, l2]
-
-    def test_execute_parallel_creates_spawn_pool_with_num_workers(
-        self, calls, pool, two_graphs
-    ):
+    def test_execute_parallel_creates_spawn_pool_with_num_workers(self, pool):
         import multiprocessing
 
-        executor.execute(two_graphs[0], num_workers=3)
+        executor.execute([FakeJob("a")], lambda job: None, num_workers=3)
         assert pool.pool_kwargs["max_workers"] == 3
         assert (
             pool.pool_kwargs["mp_context"].get_start_method()
             == multiprocessing.get_context("spawn").get_start_method()
         )
 
-    def test_execute_parallel_submits_each_graph_with_num_threads(
-        self, calls, pool, two_graphs
-    ):
-        executor.execute(two_graphs[0], num_workers=2, num_threads=5)
-        assert pool.submit.call_count == 2
-        for call in pool.submit.call_args_list:
-            assert call.args[0] is executor._execute_graph
-            assert call.kwargs == {}
-        assert pool.pool_kwargs["initializer"] is executor._init_worker_mt
-        assert pool.pool_kwargs["initargs"] == (5,)
-        submitted = [c.args[1] for c in pool.submit.call_args_list]
-        leaf_sets = [
-            {h for h in g.nodes if g.out_degree(h) == 0} for g in submitted
-        ]
-        assert sorted(map(sorted, leaf_sets)) == sorted(
-            [n.hash] for n in two_graphs[1]
+    def test_execute_parallel_passes_initializers_to_the_workers(self, pool):
+        init = MagicMock()
+        executor.execute(
+            [FakeJob("a")],
+            lambda job: None,
+            num_workers=2,
+            num_threads=5,
+            initializer=init,
+            initargs=("settings",),
         )
+        assert pool.pool_kwargs["initializer"] is executor._init_worker
+        assert pool.pool_kwargs["initargs"] == (5, init, ("settings",))
 
-    def test_execute_parallel_returns_profiles_of_all_graphs(
-        self, calls, pool, two_graphs
-    ):
-        result = executor.execute(two_graphs[0], num_workers=2)
-        assert [p["n_nodes"] for p in result] == [2, 2]
+    def test_execute_parallel_submits_jobs_most_expensive_first(self, pool):
+        jobs = [FakeJob("small", 1), FakeJob("big", 5), FakeJob("mid", 3)]
+        executor.execute(jobs, lambda job: None, num_workers=2)
+        submitted = [c.args[1].name for c in pool.submit.call_args_list]
+        assert submitted == ["big", "mid", "small"]
 
-    def test_execute_parallel_skips_graphs_without_nodes(
-        self, calls, pool, two_graphs
-    ):
-        graphs = [DiGraph(), two_graphs[0][0], DiGraph()]
-        result = executor.execute(graphs, num_workers=2)
-        assert pool.submit.call_count == 1
-        assert len(result) == 1
-
-    def test_execute_parallel_all_outputs_present_runs_no_operation(
-        self, calls, pool, make_node, tmp_path
-    ):
-        leaf = make_node(
-            "leaf",
-            (make_node("root"),),
-            out_path=tmp_path / "leaf.root",
-            exists=True,
+    def test_execute_parallel_returns_results_of_all_jobs(self, pool):
+        results = executor.execute(
+            [FakeJob("a"), FakeJob("b")],
+            lambda job: job.name,
+            num_workers=2,
         )
-        graph = builder.build_graph_from_leaf_nodes([leaf])
-        pool.submit.side_effect = None
-        pool.submit.return_value = Future()
-        pool.submit.return_value.set_result([])
-        assert executor.execute([graph], num_workers=2) == []
-        assert calls == []
+        assert sorted(results) == ["a", "b"]
 
+    def test_execute_parallel_failing_job_raises(self, pool):
+        def run(job):
+            raise RuntimeError("boom")
 
-class TestSubgraphLabel:
-    @staticmethod
-    def _graph(*nodes):
-        return builder.build_graph_from_leaf_nodes(list(nodes))
+        with pytest.raises(RuntimeError, match="boom"):
+            executor.execute([FakeJob("a")], run, num_workers=2)
 
-    def test_subgraph_label_uses_campaign_channel_dataset(self, make_node):
-        graph = self._graph(make_node("ds"))
-        assert (
-            executor._subgraph_label(graph)
-            == "campaign='c', channel='ch', dataset='ds'"
+    def test_execute_parallel_calls_on_result_for_each_job(self, pool):
+        seen = []
+        executor.execute(
+            [FakeJob("a"), FakeJob("b")],
+            lambda job: job.name,
+            num_workers=2,
+            on_result=lambda job, result: seen.append(result),
         )
-
-    def test_subgraph_label_joins_sorted_unique_input_nodes(self, make_node):
-        a, b = make_node("b"), make_node("a")
-        graph = self._graph(make_node("x", parents=(a, b)), a, b)
-        assert executor._subgraph_label(graph) == (
-            "campaign='c', channel='ch', dataset='a'; "
-            "campaign='c', channel='ch', dataset='b'"
-        )
-
-    def test_subgraph_label_without_input_files_has_fallback(self, make_filter):
-        graph = self._graph(Node(operation="filter", data=make_filter()))
-        assert executor._subgraph_label(graph) == (
-            "subgraph without input files"
-        )
+        assert sorted(seen) == ["a", "b"]
 
 
-class TestExecuteScheduling:
-    @pytest.fixture
-    def graphs(self, make_dataset):
-        def graph(name, n_files):
-            node = Node(
-                operation="input_files",
-                data=make_dataset(
-                    dataset=name, files={"main": ["f"] * n_files}
-                ),
-            )
-            return builder.build_graph_from_leaf_nodes([node])
-
-        return [graph("small", 1), graph("big", 5), graph("mid", 3)]
-
-    def test_execute_sequential_runs_largest_graph_first(
-        self, graphs, monkeypatch
-    ):
-        order = []
-
-        def fake_get_operation_fn(node):
-            def op(n, input_artifacts):
-                order.append(n.data.dataset)
-                return Artifacts()
-
-            return op
-
-        monkeypatch.setattr(executor, "get_operation_fn", fake_get_operation_fn)
-        executor.execute(graphs)
-        assert order == ["big", "mid", "small"]
-
-    def test_execute_sequential_enables_and_disables_mt_once(
-        self, graphs, monkeypatch
-    ):
+class TestInitWorker:
+    def test_init_worker_enables_mt_and_calls_initializer(self, monkeypatch):
         root_mock = MagicMock()
         monkeypatch.setattr(executor, "ROOT", root_mock)
-        monkeypatch.setattr(
-            executor, "get_operation_fn", lambda n: lambda n, a: Artifacts()
-        )
-        executor.execute(graphs, num_threads=3)
-        root_mock.EnableImplicitMT.assert_called_once_with(3)
-        root_mock.DisableImplicitMT.assert_called_once_with()
+        init = MagicMock()
+        executor._init_worker(4, init, ("a", 1))
+        root_mock.EnableImplicitMT.assert_called_once_with(4)
+        init.assert_called_once_with("a", 1)
+
+    def test_init_worker_without_initializer(self, monkeypatch):
+        monkeypatch.setattr(executor, "ROOT", MagicMock())
+        executor._init_worker(1, None, ())

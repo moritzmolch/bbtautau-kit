@@ -149,7 +149,7 @@ class HydraTask(law.Task):
 
     def marker_target(self) -> law.LocalFileTarget:
         """Completion marker for stages that write a directory of files."""
-        specs_dir = Path(self.cfg_value("artifacts.graph_specs_file")).parent
+        specs_dir = Path(self.cfg_value("artifacts.graph_specs_dir")).parent
         return law.LocalFileTarget(
             str(
                 ROOT_DIR

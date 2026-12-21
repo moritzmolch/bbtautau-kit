@@ -2,7 +2,9 @@ import logging
 import multiprocessing
 import resource
 import time
-from concurrent.futures import as_completed
+from collections.abc import Callable, Sequence
+from concurrent.futures import FIRST_COMPLETED, wait
+from typing import Protocol
 
 import ROOT
 from networkx import DiGraph, topological_sort
@@ -15,37 +17,6 @@ from xyh.core.parallel import (
 
 # Set up logging
 logger = logging.getLogger(__name__)
-
-
-def _subgraph_label(graph: DiGraph) -> str:
-    """
-    Return a human-readable label for a subgraph.
-
-    The label is built from the campaign, channel, and dataset of the
-    `input_files` nodes of the subgraph.
-
-    Parameters
-    ----------
-    graph : DiGraph
-        The subgraph to label.
-
-    Returns
-    -------
-    str
-        The label of the subgraph.
-    """
-
-    labels = sorted(
-        {
-            f"campaign='{n.data.campaign}', channel='{n.data.channel}', "
-            f"dataset='{n.data.dataset}'"
-            for n in (d["node"] for _, d in graph.nodes(data=True))
-            if n.operation == "input_files"
-        }
-    )
-    if not labels:
-        return "subgraph without input files"
-    return "; ".join(labels)
 
 
 def _prune_graph(graph: DiGraph) -> DiGraph:
@@ -158,35 +129,6 @@ def _init_worker_mt(num_threads: int) -> None:
         ROOT.EnableImplicitMT(num_threads)
 
 
-def _graph_cost(graph: DiGraph) -> int:
-    """
-    Estimate the relative cost of executing a graph.
-
-    The cost is the number of files of the main trees of the input files times
-    the number of histogram, snapshot, and binning leaf nodes (at least one).
-
-    Parameters
-    ----------
-    graph : DiGraph
-        The directed graph to estimate the cost for.
-
-    Returns
-    -------
-    int
-        The cost estimate.
-    """
-
-    n_files = 0
-    n_leaves = 0
-    for _, attrs in graph.nodes(data=True):
-        node = attrs["node"]
-        if node.operation == "input_files":
-            n_files += len(node.data.files["main"])
-        elif node.operation in _LEAF_OPERATIONS:
-            n_leaves += 1
-    return n_files * max(1, n_leaves)
-
-
 def _execute_graph(graph: DiGraph) -> dict:
     """
     Execute a single directed graph and store artifacts for each node.
@@ -252,57 +194,107 @@ def _execute_graph(graph: DiGraph) -> dict:
     }
 
 
-def execute(
-    graphs: list[DiGraph],
-    num_workers: int = 1,
-    num_threads: int = 1,
-) -> list[dict]:
+class Job(Protocol):
+    """A job for `execute`, which is submitted by its cost."""
+
+    @property
+    def cost(self) -> int: ...
+
+    @property
+    def label(self) -> str: ...
+
+
+def _init_worker(
+    num_threads: int,
+    initializer: Callable[..., None] | None,
+    initargs: tuple,
+) -> None:
     """
-    Execute the given list of disjoint processing graphs.
+    Initialize a worker process of the pool.
 
     Parameters
     ----------
-    graphs : list[DiGraph]
-        List of disjoint processing graphs to execute.
+    num_threads : int
+        The number of threads, see `_init_worker_mt`.
+
+    initializer : Callable[..., None] | None
+        Function that is called with `initargs` afterwards.
+
+    initargs : tuple
+        The arguments of `initializer`.
+    """
+
+    _init_worker_mt(num_threads)
+    if initializer is not None:
+        initializer(*initargs)
+
+
+def execute[J: Job, R](
+    jobs: Sequence[J],
+    run_job: Callable[[J], R],
+    num_workers: int = 1,
+    num_threads: int = 1,
+    initializer: Callable[..., None] | None = None,
+    initargs: tuple = (),
+    on_result: Callable[[J, R], None] | None = None,
+) -> list[R]:
+    """
+    Run independent jobs, the most expensive first.
+
+    A failing job raises its exception in this process. Finished jobs are
+    not retained, only their results.
+
+    Parameters
+    ----------
+    jobs : Sequence[J]
+        The jobs. The most expensive jobs are submitted first (stable).
+
+    run_job : Callable[[J], R]
+        Function that runs a job. For several workers, it and the jobs must be
+        picklable.
 
     num_workers : int, optional
-        The number of workers to use for parallel execution. (default: 1)
+        The number of workers. One worker runs the jobs in this process.
+        (default: 1)
 
     num_threads : int, optional
         The number of threads to use for each worker. (default: 1)
 
+    initializer : Callable[..., None] | None, optional
+        Function that is called once in each worker process with `initargs`.
+        (default: `None`)
+
+    initargs : tuple, optional
+        The arguments of `initializer`. (default: `()`)
+
+    on_result : Callable[[J, R], None] | None, optional
+        Called in this process with each finished job and its result.
+        (default: `None`)
+
     Returns
     -------
-    list[dict]
-        The profiling dictionaries of all executed subgraphs.
+    list[R]
+        The results in the order the jobs finished.
     """
 
-    # Prune graphs to remove output nodes, for which the outputs already exist
-    pruned_graphs = [
-        g
-        for g in (_prune_graph(graph) for graph in graphs)
-        if g.number_of_nodes() > 0
-    ]
-    n_graphs = len(pruned_graphs)
+    # Submit the most expensive jobs first to avoid long tails (stable)
+    ordered = sorted(jobs, key=lambda job: job.cost, reverse=True)
+    n_jobs = len(ordered)
+    results: list[R] = []
 
-    # Submit the most expensive graphs first to avoid long tails (stable)
-    pruned_graphs.sort(key=_graph_cost, reverse=True)
-
-    # Profiling dictionaries of all executed graphs
-    profiles: list[dict] = []
+    def finish(job: J, result: R) -> None:
+        results.append(result)
+        if on_result is not None:
+            on_result(job, result)
+        logger.info(f"Completed job {len(results)}/{n_jobs}: {job.label}")
 
     if num_workers == 1:
-        # For a single worker, execute graphs sequentially with multi-threading
-        # enabled once for all graphs
+        # For a single worker, run the jobs sequentially with multi-threading
+        # enabled once for all jobs
         _init_worker_mt(num_threads)
         try:
-            for i, graph in enumerate(pruned_graphs):
-                profiles.append(_execute_graph(graph))
-                label = _subgraph_label(graph)
-                logger.info(
-                    f"Completed execution of subgraph {i + 1}/{n_graphs}: "
-                    f"{label}"
-                )
+            for job in ordered:
+                finish(job, run_job(job))
         finally:
             if num_threads > 1:
                 ROOT.DisableImplicitMT()
@@ -312,21 +304,15 @@ def execute(
         with _process_pool(
             max_workers=num_workers,
             mp_context=multiprocessing.get_context("spawn"),
-            initializer=_init_worker_mt,
-            initargs=(num_threads,),
+            initializer=_init_worker,
+            initargs=(num_threads, initializer, initargs),
         ) as pool:
-            # Submit all graphs to the pool for execution
-            futures = {
-                pool.submit(_execute_graph, graph): graph
-                for graph in pruned_graphs
-            }
+            pending = {pool.submit(run_job, job): job for job in ordered}
 
-            # Collect results as they complete
-            for i, future in enumerate(as_completed(futures)):
-                profiles.append(future.result())
-                label = _subgraph_label(futures[future])
-                logger.info(
-                    f"Completed execution of subgraph {i + 1}/{n_graphs}: {label}"
-                )
+            # Collect the results as the jobs finish and drop the futures
+            while pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    finish(pending.pop(future), future.result())
 
-    return profiles
+    return results

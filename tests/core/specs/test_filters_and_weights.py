@@ -242,7 +242,7 @@ class TestCreateFiltersAndWeightsSpecs:
                 (SimpleNamespace(name="p2"), SimpleNamespace(name="d3")),
             ],
         )
-        return SimpleNamespace(loaded_fns=loaded_fns, loads=loads)
+        return SimpleNamespace(loaded_fns=loaded_fns, loads=loads, fns=fns)
 
     def _run(self, **overrides):
         kwargs = {
@@ -256,6 +256,61 @@ class TestCreateFiltersAndWeightsSpecs:
         }
         kwargs.update(overrides)
         return create_filters_and_weights_specs(**kwargs)
+
+    def test_datasets_argument_selects_datasets(self, patch_config):
+        specs = self._run(datasets=["d2", "d3"])
+        assert [(s.process, s.dataset) for s in specs] == [
+            ("p1", "d2"),
+            ("p2", "d3"),
+        ]
+
+    def test_datasets_argument_filters_before_the_classes_are_created(
+        self, monkeypatch, patch_config
+    ):
+        record = []
+        monkeypatch.setitem(
+            patch_config.fns, "pkg:filters", _make_fn({"f": "1"}, record)
+        )
+        self._run(datasets=["d2"])
+        assert [kwargs["dataset_inst"].name for kwargs in record] == ["d2"]
+
+    def test_no_datasets_argument_selects_all_datasets(self, patch_config):
+        assert len(self._run(datasets=None)) == 3
+
+    def test_empty_datasets_argument_selects_nothing(self, patch_config):
+        assert self._run(datasets=[]) == []
+
+    def test_missing_shifts_are_collected_and_not_logged(
+        self, patch_config, monkeypatch, caplog
+    ):
+        def fake_spec(*args, missing_shifts=None, **kwargs):
+            missing_shifts.add("gone")
+            return []
+
+        monkeypatch.setattr(
+            module, "create_filters_and_weights_spec", fake_spec
+        )
+        missing = set()
+        with caplog.at_level("INFO", logger=module.__name__):
+            self._run(missing_shifts=missing)
+        assert missing == {("c", "tt", "gone")}
+        assert "not available" not in caplog.text
+        assert "Added" not in caplog.text
+
+    def test_missing_shifts_are_logged_without_collection(
+        self, patch_config, monkeypatch, caplog
+    ):
+        def fake_spec(*args, missing_shifts=None, **kwargs):
+            missing_shifts.add("gone")
+            return []
+
+        monkeypatch.setattr(
+            module, "create_filters_and_weights_spec", fake_spec
+        )
+        with caplog.at_level("INFO", logger=module.__name__):
+            self._run()
+        assert caplog.text.count("not available in the files") == 1
+        assert "Added 0 filters and weights specs" in caplog.text
 
     def test_spec_created_per_process_dataset_pair(self, patch_config):
         specs = self._run()
@@ -545,6 +600,28 @@ class TestCreateShiftedSpecs:
         assert [s.variation for s in disabled] == ["nominal", "ff"]
         assert [s.digest for s in plain] == [s.digest for s in disabled]
         assert all(s.column_map == () for s in disabled)
+
+
+class TestLogMissingShifts:
+    def test_one_warning_per_campaign_and_channel_with_sorted_unique_names(
+        self, caplog
+    ):
+        missing = [
+            ("c", "tt", "b"),
+            ("c", "tt", "a"),
+            ("c", "tt", "a"),
+            ("c", "et", "z"),
+        ]
+        with caplog.at_level("WARNING", logger=module.__name__):
+            module.log_missing_shifts(missing)
+        assert len(caplog.records) == 2
+        assert "2 configured variations" in caplog.text
+        assert "instead: a, b" in caplog.text
+
+    def test_nothing_missing_logs_nothing(self, caplog):
+        with caplog.at_level("WARNING", logger=module.__name__):
+            module.log_missing_shifts(set())
+        assert caplog.text == ""
 
 
 def test_create_specs_enabled_without_systematics_fn_raises(monkeypatch):

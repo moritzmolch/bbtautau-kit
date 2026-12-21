@@ -1,10 +1,15 @@
 #!/usr/bin/env python
 """
-Browse the shape-processing graphs of a ``graphs.json.gz`` spec file in a web
-browser.
+Browse the shape-processing graphs of one campaign and channel in a web browser.
 
-The graphs written by ``create_graph_specs`` are far too large to be drawn as a
-single picture (typically 10^5 nodes). This tool therefore starts a small local
+The graphs are dumped by ``run_graphs`` to one spec file per campaign and
+channel, ``specs/graphs/<campaign>__<channel>.json.gz``. The spec file of a
+single campaign and channel is browsed at a time. Productions of earlier
+versions have a single ``specs/graphs.json.gz`` with all campaigns and
+channels, which can be browsed as well.
+
+The graphs are far too large to be drawn as a single picture (typically 10^5
+nodes). This tool therefore starts a small local
 web server (Python standard library only) that serves an interactive page:
 
 * a lazily expanded tree of the graph, starting at the input-file nodes,
@@ -17,10 +22,10 @@ web server (Python standard library only) that serves an interactive page:
 
 Usage
 -----
-    python -m xyh.scripts.browse_graphs data/output/shapes-2026-09-30/specs/graphs.json.gz
+    python -m xyh.scripts.browse_graphs data/output/shapes-2026-09-30/specs/graphs/2024_nano_v15__mm.json.gz
 
     # or via the wrapper
-    bin/browse_graphs data/output/shapes-2026-09-30/specs/graphs.json.gz
+    bin/browse_graphs data/output/shapes-2026-09-30/specs/graphs/2024_nano_v15__mm.json.gz
 
 When running on a remote machine, forward the port to your laptop and open the
 printed URL there::
@@ -146,14 +151,14 @@ class GraphIndex:
         kids = self.children[node_id]
         return {
             "total": len(kids),
-            "children": [self.summary(i) for i in kids[offset : offset + limit]],
+            "children": [
+                self.summary(i) for i in kids[offset : offset + limit]
+            ],
         }
 
     def detail(self, node_id: str) -> dict:
         path = self.ancestors(node_id)
-        chain = [
-            {**self.summary(i), "spec": self._chain_spec(i)} for i in path
-        ]
+        chain = [{**self.summary(i), "spec": self._chain_spec(i)} for i in path]
         filters = [
             self.nodes[i]["spec"]["expression"]
             for i in path
@@ -204,7 +209,9 @@ class GraphIndex:
         return {"total": n_hits, "results": [self.summary(i) for i in hits]}
 
 
-def make_handler(index: GraphIndex, source: Path) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    index: GraphIndex, source: Path
+) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):  # noqa: A002
             logger.debug(format, *args)
@@ -218,9 +225,7 @@ def make_handler(index: GraphIndex, source: Path) -> type[BaseHTTPRequestHandler
             self.wfile.write(body)
 
         def _json(self, data, status: int = 200) -> None:
-            self._send(
-                status, json.dumps(data).encode(), "application/json"
-            )
+            self._send(status, json.dumps(data).encode(), "application/json")
 
         def do_GET(self) -> None:  # noqa: N802
             url = urlparse(self.path)
@@ -275,7 +280,11 @@ def make_handler(index: GraphIndex, source: Path) -> type[BaseHTTPRequestHandler
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("graph_specs", type=Path, help="graphs.json.gz file")
+    parser.add_argument(
+        "graph_specs",
+        type=Path,
+        help="graph specs file of a campaign and channel",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
@@ -292,7 +301,9 @@ def main(argv: list[str] | None = None) -> int:
     server = ThreadingHTTPServer(
         (args.host, args.port), make_handler(index, args.graph_specs)
     )
-    logger.info("Serving on http://%s:%d  (Ctrl+C to stop)", args.host, args.port)
+    logger.info(
+        "Serving on http://%s:%d  (Ctrl+C to stop)", args.host, args.port
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

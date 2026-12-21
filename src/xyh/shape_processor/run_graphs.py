@@ -4,6 +4,8 @@ import itertools
 import logging
 import pstats
 import resource
+import shutil
+import tempfile
 from dataclasses import asdict, replace
 from pathlib import Path
 from time import time
@@ -16,22 +18,21 @@ from xyh.config.systematics import SystematicsConfig
 from xyh.core.binning import load_binning_overrides
 from xyh.core.cli import hydra_cli
 from xyh.core.config import load_inventory
-from xyh.core.graph.builder import (
-    build_binning_graph,
-    build_histograms_graph,
-    build_snapshots_graph,
+from xyh.core.graph.dumps import ChannelDumper, join_histogram_keys
+from xyh.core.graph.job import (
+    GraphJob,
+    GraphSettings,
+    JobResult,
+    create_jobs,
+    execute_jobs,
 )
-from xyh.core.graph.executor import execute
-from xyh.core.graph.serialization import graphs_to_specs, histogram_keys
 from xyh.core.io import dump_json
 from xyh.core.specs.binning import create_binning_specs
 from xyh.core.specs.dataset import apply_default_files_per_chunk
-from xyh.core.specs.filters_and_weights import create_filters_and_weights_specs
+from xyh.core.specs.filters_and_weights import log_missing_shifts
 from xyh.core.specs.inputs import resolve_processes
 from xyh.core.specs.ntuple_index import discover_ntuples
 from xyh.core.specs.shifts import shift_columns_to_json
-from xyh.core.specs.specs import Context, FiltersAndWeights
-from xyh.core.specs.storage import SpecsStorage
 
 logger = logging.getLogger(__name__)
 
@@ -90,74 +91,22 @@ def _get_systematics_config(cfg: DictConfig, mode: str) -> SystematicsConfig:
     return systematics_cfg
 
 
-def _warn_unshifted_variables(
-    specs: list[FiltersAndWeights],
-    specs_storage: SpecsStorage,
-    shifted_variables: list[str] | None,
-) -> None:
+def _log_unshifted_variables(pairs: set[tuple[str, str]]) -> None:
     """
     Warn about variables that are not shifted in contexts with shifted
-    selection.
-
-    The friends of the ntuples have no shifted branches yet, so a variable
-    from a friend (e.g. a classifier score) only sees the shift in the
-    selection and the weights. A warning is logged once for every pair of
-    variable and shift.
+    selection, once for every pair of variable and shift.
 
     Parameters
     ----------
-    specs : list[FiltersAndWeights]
-        The filters and weights specs of all contexts.
-
-    specs_storage : SpecsStorage
-        The storage of the specs.
-
-    shifted_variables : list[str] | None
-        The variables that are filled in shifted contexts, `None` for all.
+    pairs : set[tuple[str, str]]
+        The pairs of variable and shift, see `find_unshifted_variables`.
     """
 
-    nominal_filters = {
-        (s.campaign, s.channel, s.category, s.dataset, s.process): s.filters
-        for s in specs
-        if s.variation == "nominal"
-    }
-    warned: set[tuple[str, str]] = set()
-    for spec in specs:
-        if not spec.column_map:
-            continue
-        key = (spec.campaign, spec.channel, spec.category)
-        base = nominal_filters.get((*key, spec.dataset, spec.process))
-        if base is None or spec.filters == base:
-            continue
-
-        # The selection is shifted: find variables that are not
-        context = Context(
-            campaign=spec.campaign,
-            channel=spec.channel,
-            category=spec.category,
-            dataset=spec.dataset,
-            process=spec.process,
-            variation=spec.variation,
+    for variable, shift in sorted(pairs):
+        logger.warning(
+            f"Variable '{variable}' has no shifted columns, but the "
+            f"selection of the shift '{shift}' is shifted"
         )
-        shift = spec.variation.removesuffix("Up").removesuffix("Down")
-        for variable in specs_storage.get_variables(context):
-            if shifted_variables is not None and variable not in (
-                shifted_variables
-            ):
-                continue
-            shifted = specs_storage.get_histogram_spec(context, variable)
-            nominal = specs_storage.get_histogram_spec(
-                replace(context, variation="nominal"), variable
-            )
-            if shifted.binning.expression != nominal.binning.expression:
-                continue
-            if (variable, shift) in warned:
-                continue
-            warned.add((variable, shift))
-            logger.warning(
-                f"Variable '{variable}' has no shifted columns, but the "
-                f"selection of the shift '{shift}' is shifted"
-            )
 
 
 def _peak_rss_mb() -> float:
@@ -273,27 +222,13 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
         binning_overrides=binning_overrides,
     )
 
-    # Create the filter and weight specs
-    filters_and_weights_specs = create_filters_and_weights_specs(
-        inventory_factory_fn_path=cfg["inventory"]["factory_fn"],
-        inventory_factory_kwargs=cfg["inventory"]["factory_fn_kwargs"],
-        campaigns=cfg["inventory"]["campaigns"],
-        channels=cfg["inventory"]["channels"],
-        categories=cfg["inventory"]["categories"],
-        filters_fn_path=cfg["inventory"]["filters_fn"],
-        weights_fn_path=cfg["inventory"]["weights_fn"],
-        systematics_cfg=systematics_cfg,
-        systematics_fn_path=cfg["inventory"].get("systematics_fn"),
-        shift_columns=shift_columns,
-        binning_specs=binning_specs,
-    )
-
     # In binning mode, keep only the nominal data events: the equipopulated
     # binning is optimized on data only. The axes labels of the variables are
     # collected for the control plots.
     binning_labels: dict[tuple[str, str], str] = {}
+    data_processes: frozenset[str] | None = None
     if is_binning:
-        data_processes = set()
+        processes: set[str] = set()
         for campaign, channel in itertools.product(
             cfg["inventory"]["campaigns"],
             cfg["inventory"]["channels"],
@@ -304,7 +239,7 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
                 channel,
                 **cfg["inventory"]["factory_fn_kwargs"],
             )
-            data_processes.update(
+            processes.update(
                 resolve_processes(
                     inventory, cfg["binning"]["data_process_group"]
                 )
@@ -313,11 +248,7 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
                 binning_labels[(channel, variable.name)] = (
                     variable.x_title or variable.name
                 )
-        filters_and_weights_specs = [
-            spec
-            for spec in filters_and_weights_specs
-            if spec.variation == "nominal" and spec.process in data_processes
-        ]
+        data_processes = frozenset(processes)
 
     # Dump specs to output file
     dump_json(
@@ -327,10 +258,6 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
     dump_json(
         [asdict(b) for b in binning_specs],
         Path(cfg["binning_specs_file"]),
-    )
-    dump_json(
-        [asdict(fw) for fw in filters_and_weights_specs],
-        Path(cfg["filters_and_weights_specs_file"]),
     )
 
     # Set output dir based on mode
@@ -343,76 +270,82 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
     else:
         raise ValueError(f"Invalid graph processing mode: {mode}")
 
-    # Build the graphs from the individual specs. Every filters and weights
-    # spec defines the analysis context of one chain of operations.
-    specs_storage = SpecsStorage(
-        dataset_specs=dataset_specs,
-        filters_and_weights_specs=filters_and_weights_specs,
-        binning_specs=binning_specs,
+    # One job per dataset (chunk) creates its filters and weights specs and
+    # builds and executes its graphs in a worker. The fragments of the dumps
+    # are written to a temporary directory next to the dumps.
+    jobs = create_jobs(dataset_specs, shift_columns, mode)
+    graphs_dir = Path(cfg["graph_specs_dir"])
+    specs_dir = Path(cfg["filters_and_weights_specs_dir"])
+    graphs_dir.parent.mkdir(parents=True, exist_ok=True)
+    fragment_dir = Path(
+        tempfile.mkdtemp(prefix=".fragments-", dir=graphs_dir.parent)
     )
-    contexts = [
-        Context(
-            campaign=spec.campaign,
-            channel=spec.channel,
-            category=spec.category,
-            dataset=spec.dataset,
-            process=spec.process,
-            variation=spec.variation,
-        )
-        for spec in filters_and_weights_specs
-    ]
-    if mode == "histogram":
-        shifted_variables = (
-            list(systematics_cfg.variables)
-            if systematics_cfg.variables is not None
-            else None
-        )
-        if systematics_cfg.enabled:
-            _warn_unshifted_variables(
-                filters_and_weights_specs, specs_storage, shifted_variables
-            )
-        graphs = build_histograms_graph(
-            contexts,
-            None,
-            specs_storage,
-            output_dir,
-            shifted_variables=shifted_variables,
-        )
-    elif mode == "snapshot":
-        snapshot_columns = cfg["snapshots"].get("columns")
-        graphs = build_snapshots_graph(
-            contexts,
-            list(snapshot_columns) if snapshot_columns else None,
-            specs_storage,
-            output_dir,
-        )
-    else:
-        graphs = build_binning_graph(contexts, specs_storage, output_dir)
-    logger.info(f"Built {len(graphs)} independent graphs")
+    snapshot_columns = cfg["snapshots"].get("columns")
+    execute_graphs = bool(cfg["graph_processing"].get("execute", True))
+    settings = GraphSettings(
+        inventory_factory_fn_path=cfg["inventory"]["factory_fn"],
+        inventory_factory_kwargs=cast(
+            dict[str, Any],
+            OmegaConf.to_container(
+                OmegaConf.create(cfg["inventory"]["factory_fn_kwargs"]),
+                resolve=True,
+            ),
+        ),
+        categories=list(cfg["inventory"]["categories"]),
+        filters_fn_path=cfg["inventory"]["filters_fn"],
+        weights_fn_path=cfg["inventory"]["weights_fn"],
+        systematics_fn_path=cfg["inventory"].get("systematics_fn"),
+        systematics_cfg=systematics_cfg,
+        mode=mode,
+        output_dir=str(output_dir),
+        binning_specs=tuple(binning_specs),
+        fragment_dir=str(fragment_dir),
+        snapshot_columns=(
+            tuple(snapshot_columns) if snapshot_columns else None
+        ),
+        data_processes=data_processes,
+        execute=execute_graphs,
+    )
+    dumper = ChannelDumper(jobs, graphs_dir, specs_dir)
+    unshifted: set[tuple[str, str]] = set()
 
-    # Dump the graph specs for the downstream stages
-    dump_json(graphs_to_specs(graphs), Path(cfg["graph_specs_file"]))
+    def on_result(job: GraphJob, result: JobResult) -> None:
+        # Warn about unshifted variables as soon as they are found, once each
+        _log_unshifted_variables(result.unshifted_variables - unshifted)
+        unshifted.update(result.unshifted_variables)
+        dumper.add(job, result)
 
-    # Run graph processing and production of output files
+    logger.info(f"Processing {len(jobs)} datasets and chunks")
     graph_start = time()
-    profiles = execute(
-        graphs,
-        num_workers=cfg["graph_processing"]["num_workers"],
-        num_threads=cfg["graph_processing"]["num_threads"],
-    )
-    graph_wall_s = round(time() - graph_start, 3)
-
-    # In histogram mode, list the histogram keys of each output file for the
-    # downstream stages
-    if mode == "histogram":
-        dump_json(
-            histogram_keys(graphs),
-            Path(cfg["histogram_keys_file"]),
+    try:
+        results = execute_jobs(
+            jobs,
+            settings,
+            num_workers=cfg["graph_processing"]["num_workers"],
+            num_threads=cfg["graph_processing"]["num_threads"],
+            on_result=on_result,
         )
+        graph_wall_s = round(time() - graph_start, 3)
+
+        # In histogram mode, list the histogram keys of each output file for
+        # the downstream stages
+        if mode == "histogram":
+            join_histogram_keys(Path(cfg["histogram_keys_file"]), results)
+    finally:
+        shutil.rmtree(fragment_dir, ignore_errors=True)
+
+    # Report what the jobs collected
+    n_graphs = sum(r.n_graphs for r in results)
+    logger.info(
+        f"Built {n_graphs} independent graphs from "
+        f"{sum(r.n_specs for r in results)} filters and weights specs"
+    )
+    log_missing_shifts({m for r in results for m in r.missing_shifts})
+    profiles = [p for r in results for p in r.profiles]
 
     # In binning mode, derive the equipopulated binning from the values that
     # were written by the graphs and store it as binning overrides
-    if is_binning:
+    if is_binning and execute_graphs:
         from xyh.binning import derive_binning
 
         binning_settings = cast(
@@ -433,8 +366,9 @@ def _run(cfg: DictConfig, profiling_cfg: DictConfig, cprofile: bool = False):
         report["memory"] = {"peak_rss_mb": round(_peak_rss_mb(), 3)}
         report["subgraphs"] = profiles
         report["totals"] = {
-            "subgraphs": len(graphs),
+            "subgraphs": n_graphs,
             "run_s": graph_wall_s,
+            "build_s": round(sum(r.build_s for r in results), 3),
             "nodes_declared": sum(p["n_nodes"] for p in profiles),
             "leaf_nodes": sum(p["n_leaf_nodes"] for p in profiles),
             "events_processed": sum(p["events_processed"] for p in profiles),

@@ -1,7 +1,7 @@
 import itertools
 import logging
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from fnmatch import fnmatch
 from functools import cache
 from typing import Any
@@ -314,6 +314,8 @@ def create_filters_and_weights_specs(
     systematics_fn_path: str | None = None,
     shift_columns: Mapping[DatasetKey, ShiftColumns] | None = None,
     binning_specs: Sequence[Binning] | None = None,
+    datasets: Collection[str] | None = None,
+    missing_shifts: set[tuple[str, str, str]] | None = None,
 ):
     """
     Create the filters and weights specs of all contexts.
@@ -343,6 +345,19 @@ def create_filters_and_weights_specs(
     binning_specs : Sequence[Binning] | None
         The binning specs, whose variable expressions count for the decision
         whether a shift changes a context.
+
+    datasets : Collection[str] | None
+        If given, only the datasets with these names are processed. The other
+        datasets are skipped before any filter or weight class is evaluated.
+        Default: `None`, all datasets.
+
+    missing_shifts : set[tuple[str, str, str]] | None
+        If given, the configured shifts that the files of a dataset do not
+        contain are added to this set as tuples of campaign, channel, and
+        shift name instead of being logged, and the number of specs of each
+        category is logged on debug level only. Use `log_missing_shifts` to
+        report them once for several calls. Default: `None`, the shifts are
+        logged here.
 
     Returns
     -------
@@ -380,7 +395,9 @@ def create_filters_and_weights_specs(
     interner = _SpecInterner()
 
     # Names of shifts that are configured, but missing in the files
-    missing_shifts: set[tuple[str, str, str]] = set()
+    collect_missing = missing_shifts is not None
+    if missing_shifts is None:
+        missing_shifts = set()
 
     # Container of  filters and weights specs for each context
     filters_and_weights_specs = []
@@ -427,6 +444,11 @@ def create_filters_and_weights_specs(
             for process_inst, dataset_inst in gen_process_and_dataset_insts(
                 inventory
             ):
+                # Skip datasets that are not requested before evaluating any
+                # filter or weight
+                if datasets is not None and dataset_inst.name not in datasets:
+                    continue
+
                 # Check if process is going to be skipped
                 if skip_process_in_category(category_inst, process_inst):
                     continue
@@ -473,23 +495,38 @@ def create_filters_and_weights_specs(
                 )
             filters_and_weights_specs.extend(filters_and_weights_specs_category)
 
-            logger.info(
+            logger.log(
+                logging.DEBUG if collect_missing else logging.INFO,
                 f"Added {len(filters_and_weights_specs_category)} filters and "
-                + "weights specs"
+                + "weights specs",
             )
 
     # Report the shifts that are not available in the files
-    if missing_shifts:
-        by_context: dict[tuple[str, str], list[str]] = {}
-        for campaign, channel, name in sorted(missing_shifts):
-            by_context.setdefault((campaign, channel), []).append(name)
-        for (campaign, channel), names in by_context.items():
-            logger.warning(
-                f"{len(names)} configured variations are not available in "
-                f"the files of some datasets of campaign {campaign} and "
-                f"channel {channel}, their nominal histograms are used "
-                f"instead: {', '.join(names[:5])}"
-                + (", ..." if len(names) > 5 else "")
-            )
+    if not collect_missing:
+        log_missing_shifts(missing_shifts)
 
     return filters_and_weights_specs
+
+
+def log_missing_shifts(missing_shifts: Collection[tuple[str, str, str]]):
+    """
+    Log the configured shifts that are missing in the files, once for each
+    campaign and channel.
+
+    Parameters
+    ----------
+    missing_shifts : Collection[tuple[str, str, str]]
+        Tuples of campaign, channel, and shift name.
+    """
+
+    by_context: dict[tuple[str, str], list[str]] = {}
+    for campaign, channel, name in sorted(set(missing_shifts)):
+        by_context.setdefault((campaign, channel), []).append(name)
+    for (campaign, channel), names in by_context.items():
+        logger.warning(
+            f"{len(names)} configured variations are not available in "
+            f"the files of some datasets of campaign {campaign} and "
+            f"channel {channel}, their nominal histograms are used "
+            f"instead: {', '.join(names[:5])}"
+            + (", ..." if len(names) > 5 else "")
+        )
