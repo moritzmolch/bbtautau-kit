@@ -44,3 +44,29 @@ def test_run_in_parallel_parallel_distributes_over_pool(monkeypatch):
     assert sorted(results) == [1, 2, 3, 4, 5]
     assert submitted["max_workers"] == 3
     assert submitted["mp_context"] is None
+
+
+def test_process_pool_passes_initializer_to_workers(monkeypatch):
+    captured = {}
+
+    class _FakePool:
+        _processes = None
+
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def shutdown(self, **kwargs):
+            pass
+
+    monkeypatch.setattr("xyh.core.parallel.ProcessPoolExecutor", _FakePool)
+    calls = []
+
+    from xyh.core.parallel import _process_pool
+
+    with _process_pool(
+        2, initializer=lambda *a: calls.append(a), initargs=(7,)
+    ):
+        pass
+
+    captured["initializer"](*captured["initargs"])
+    assert calls == [(7,)]

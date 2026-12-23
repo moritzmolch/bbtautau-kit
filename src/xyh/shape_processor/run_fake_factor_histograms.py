@@ -2,6 +2,7 @@ from pathlib import Path
 
 from omegaconf import DictConfig
 
+from xyh.config.systematics import SystematicsConfig
 from xyh.core.cli import hydra_cli
 from xyh.core.histograms.fake_factors import run_fake_factor_histograms
 
@@ -17,6 +18,8 @@ def main(cfg: DictConfig):
         categories=cfg["inventory"]["categories"],
         variables=cfg["inventory"]["variables"],
         histograms_dir=Path(cfg["histograms_dir"]),
+        systematics_cfg=SystematicsConfig.from_cfg(cfg.get("systematics")),
+        systematics_fn_path=cfg["inventory"].get("systematics_fn"),
     )
 
 

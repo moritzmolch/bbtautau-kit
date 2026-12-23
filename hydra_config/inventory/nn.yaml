@@ -21,12 +21,15 @@ factory_fn_kwargs:
 filters_fn: "xyh.filters.default_filters"
 weights_fn: "xyh.weights.default_weights"
 
+# Function returning the systematics of a campaign and channel
+systematics_fn: "xyh.config.systematics.get_systematics"
+
 # Analysis context: campaigns, channels, categories, and variables to process
 campaigns:
-# - "2022_pre_ee_nano_v12"
-# - "2022_post_ee_nano_v12"
-# - "2023_pre_bpix_nano_v12"
-# - "2023_post_bpix_nano_v12"
+- "2022_pre_ee_nano_v12"
+- "2022_post_ee_nano_v12"
+- "2023_pre_bpix_nano_v12"
+- "2023_post_bpix_nano_v12"
 - "2024_nano_v15"
 - "2025_nano_v15"
 channels:

@@ -47,8 +47,15 @@ def plot_distribution(
 def plot_band(
     ax: mpl.axes.Axes,
     hist: ROOT.TH1,
+    unc_lower: np.ndarray | None = None,
+    unc_upper: np.ndarray | None = None,
     **kwargs,
 ):
+    """Draw the uncertainty band of a histogram.
+
+    The band spans the bin errors, unless the absolute lower and upper
+    uncertainties per bin are given.
+    """
     # check that kwargs does not contain `x`, `y1`, `y2`, and `step` as these parameters of `fill_between` are provided by the code in this function
     not_allowed_kwargs = ["x", "y1", "y2", "step"]
     if any(k in kwargs for k in not_allowed_kwargs):
@@ -68,8 +75,8 @@ def plot_band(
     unc = np.array(
         [hist.GetBinError(i) for i in range(1, hist.GetNbinsX() + 1)]
     )
-    values_lower = values - unc
-    values_upper = values + unc
+    values_lower = values - (unc if unc_lower is None else unc_lower)
+    values_upper = values + (unc if unc_upper is None else unc_upper)
 
     # append dummy value at the end to synchronize array length with edges
     values_lower = np.append(values_lower, values_lower[-1])
@@ -377,6 +384,7 @@ def plot(
     era: str | None = None,
     sqrt_s: float | None = None,
     fit_ratio: bool = False,
+    hist_backgrounds_unc: tuple[np.ndarray, np.ndarray] | None = None,
 ):
     # set parameters which are not provided to default values
     hist_signals = hist_signals or []
@@ -410,7 +418,32 @@ def plot(
     plot_stack(ax_top, hist_backgrounds, **stack_kwargs)
 
     # band for the total background uncertainties
-    plot_band(ax_top, hist_backgrounds_total)
+    band_kwargs = {}
+    ratio_band_kwargs = {}
+    if hist_backgrounds_unc is not None:
+        unc_lower, unc_upper = hist_backgrounds_unc
+        band_kwargs = {
+            "unc_lower": unc_lower,
+            "unc_upper": unc_upper,
+            "label": r"Stat. $\oplus$ syst. unc.",
+            # hatched, so that the wide band does not hide the stack
+            "facecolor": "none",
+            "hatch": "////",
+            "linewidth": 0.0,
+        }
+        # relative uncertainty; empty bins get zero width
+        total = np.array(
+            [
+                hist_backgrounds_total.GetBinContent(i)
+                for i in range(1, hist_backgrounds_total.GetNbinsX() + 1)
+            ]
+        )
+        safe = np.where(total != 0, total, 1.0)
+        ratio_band_kwargs = {
+            "unc_lower": np.where(total != 0, unc_lower / safe, 0.0),
+            "unc_upper": np.where(total != 0, unc_upper / safe, 0.0),
+        }
+    plot_band(ax_top, hist_backgrounds_total, **band_kwargs)
 
     # signal shape
     for hist_signal in hist_signals:
@@ -449,7 +482,7 @@ def plot(
     ax_bottom.axhline(1, color="black", linestyle="dashed")
 
     # plot the relative uncertainty of the total background
-    plot_band(ax_bottom, hist_backgrounds_total_ratio)
+    plot_band(ax_bottom, hist_backgrounds_total_ratio, **ratio_band_kwargs)
 
     if fit_ratio and hist_data_ratio is not None:
         # do the fit

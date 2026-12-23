@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from xyh.core.parallel import run_in_parallel
@@ -26,6 +26,7 @@ from xyh.fit.limits import (
 from xyh.fit.mass_points import MassPoint
 from xyh.fit.scope import FitScope
 from xyh.fit.shapes import build_point_shapes, write_shapes_file
+from xyh.fit.systematics import FitSystematics
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,7 @@ class PointTask:
     min_real_events: float | None = None
     auto_mc_stats: float | None = None
     exclude: tuple[str, ...] = ()
+    systematics: FitSystematics = field(default_factory=FitSystematics)
     stop_after: str = "limits"
     # Recreate files that are already on disk
     overwrite: bool = False
@@ -109,9 +111,12 @@ def prepare_point(task: PointTask) -> None:
             task.exclude,
             task.rebin,
             task.min_real_events,
+            task.systematics,
         )
         write_shapes_file(out / SHAPES_IN_FILE, bins, task.point.signal_process)
-        spec = build_datacard_spec(task.point, bins, task.auto_mc_stats)
+        spec = build_datacard_spec(
+            task.point, bins, task.auto_mc_stats, systematics=task.systematics
+        )
         write_spec(spec, out / SPEC_FILE)
     else:
         logger.info(f"Reuse shapes of {task.point.signal_process}")
@@ -266,7 +271,7 @@ def run_fit(
     # Stage 2: Fits with FitDiagnostics
     if first.stop_after in ["fit", "limits"]:
         ready = [t for t in tasks if t.point not in failed]
-        outcomes = run_in_parallel(_fit_point_safe, tasks, num_workers)
+        outcomes = run_in_parallel(_fit_point_safe, ready, num_workers)
         failed.update({p: e for p, e in outcomes if e is not None})
 
     # Stage 3: limits of all points with a workspace

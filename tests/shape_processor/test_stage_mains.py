@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 from omegaconf import OmegaConf
 
+from xyh.config.systematics import SystematicsConfig
 from xyh.shape_processor import (
     merge_histograms,
     plot_shapes,
@@ -66,7 +67,26 @@ class TestMergeHistogramsMain:
             **inventory_kwargs,
             histograms_dir=Path("hist"),
             output_file=Path("hist/merged.root"),
+            systematics_cfg=SystematicsConfig(),
+            systematics_fn_path=None,
         )
+
+    def test_forwards_systematics_settings(self, monkeypatch):
+        mock = MagicMock()
+        monkeypatch.setattr(merge_histograms, "merge_histograms", mock)
+        _call(
+            merge_histograms,
+            {
+                "inventory": {**INVENTORY, "systematics_fn": "pkg:syst"},
+                "histograms_dir": "hist",
+                "merged_histograms_file": "hist/merged.root",
+                "systematics": {"enabled": True, "variables": ["pt"]},
+            },
+        )
+        kwargs = mock.call_args.kwargs
+        assert kwargs["systematics_cfg"].enabled
+        assert kwargs["systematics_cfg"].variables == ("pt",)
+        assert kwargs["systematics_fn_path"] == "pkg:syst"
 
     def test_composed_config_provides_all_arguments(self, monkeypatch):
         mock = MagicMock()
@@ -87,6 +107,8 @@ class TestMergeHistogramsMain:
             "variables",
             "histograms_dir",
             "output_file",
+            "systematics_cfg",
+            "systematics_fn_path",
         }
 
 
@@ -111,6 +133,9 @@ class TestPlotShapesMain:
             output_dir=Path("plots"),
             extensions=["png", "pdf"],
             num_workers=4,
+            systematics=False,
+            systematics_fn_path=None,
+            systematics_config=None,
         )
         kwargs = mock.call_args.kwargs
         assert type(kwargs["inventory_factory_kwargs"]) is dict
@@ -161,7 +186,10 @@ class TestRunFakeFactorHistogramsMain:
             {"inventory": INVENTORY, "histograms_dir": "hist"},
         )
         mock.assert_called_once_with(
-            **inventory_kwargs, histograms_dir=Path("hist")
+            **inventory_kwargs,
+            histograms_dir=Path("hist"),
+            systematics_cfg=SystematicsConfig(),
+            systematics_fn_path=None,
         )
 
     def test_composed_config_provides_all_arguments(self, monkeypatch):

@@ -6,9 +6,9 @@ selection of a category.
 The main shape-production pipeline computes the ``filters`` (selections) and
 ``weights`` (event-weight expressions) for every combination of campaign,
 channel, category, process group member, and dataset, stores them in the
-``filters_and_weights.json.gz`` spec file, and embeds the ntuple file lists in
-the ``graphs.json.gz`` spec file. This script reuses these artifacts in order
-to
+``filters_and_weights/<campaign>__<channel>.json.gz`` spec file, and embeds the
+ntuple file lists in the ``graphs/<campaign>__<channel>.json.gz`` spec file.
+This script reuses these artifacts in order to
 
 * apply exactly the same selection as the ordinary analysis (the filter
   expressions of the requested category),
@@ -45,10 +45,10 @@ A minimal configuration file looks like::
     shapes_tag: "shapes-2026-09-21-ntuples-2026-06-10-no-bjet-filters-with-bjet-weights"
 
 The ``shapes_tag`` selects the shapes output tree under ``data/output/`` from
-which the ``filters_and_weights.json.gz`` and ``graphs.json.gz`` spec files are
-read. All other keys are optional and fall back to reasonable defaults (see
-``main``). The ``process_group`` key must name a process group of the process
-set (e.g. ``tt``, ``z_2l``, ``vv``); all of its member processes and datasets
+which the ``filters_and_weights`` and ``graphs`` spec files of the campaign and
+channel are read (single files of earlier productions are supported). All other
+keys are optional and fall back to reasonable defaults (see ``main``). The
+``process_group`` key must name a process group of the process set (e.g. ``tt``, ``z_2l``, ``vv``); all of its member processes and datasets
 are summed. The ``weight`` key must be one of the weight names defined for the
 process group (e.g. ``pileup_weight``, ``gen_weight``, ``trigger_weight``,
 ``id_wgt_bjet_shape``, ...). If it is not present, the script raises an error
@@ -312,8 +312,10 @@ def run_configuration(cfg: dict) -> None:
     category_inst = channel_inst.get_category(category)
 
     # Load the specs produced by the shape pipeline
-    weights_specs = load_specs(shapes_tag, "filters_and_weights")
-    graph_specs = load_specs(shapes_tag, "graphs")
+    weights_specs = load_specs(
+        shapes_tag, "filters_and_weights", campaign, channel
+    )
+    graph_specs = load_specs(shapes_tag, "graphs", campaign, channel)
 
     # Resolve the process group of the process set to its member processes and
     # select the filters/weights specs of those processes.

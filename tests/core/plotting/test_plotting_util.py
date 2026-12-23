@@ -5,6 +5,7 @@ import matplotlib
 matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 import ROOT  # noqa: E402
 
@@ -81,3 +82,22 @@ def test_plot_with_data_fit_adds_lines_to_ratio_panel(backgrounds, data):
         hist_data=data, hist_backgrounds=backgrounds, fit_ratio=False
     )
     assert len(ax_fit.lines) > len(ax_nofit.lines)
+
+
+def _legend_labels(ax):
+    return [t.get_text() for t in ax.get_legend().get_texts()]
+
+
+def test_plot_with_background_uncertainty_labels_band_in_legend(backgrounds):
+    unc = (np.array([5.0, 6.0, 7.0]), np.array([8.0, 9.0, 10.0]))
+    _, axes = _plot(
+        hist_data=None, hist_backgrounds=backgrounds, hist_backgrounds_unc=unc
+    )
+    assert r"Stat. $\oplus$ syst. unc." in _legend_labels(axes[0])
+
+
+def test_plot_without_background_uncertainty_has_no_syst_legend_entry(
+    backgrounds,
+):
+    _, axes = _plot(hist_data=None, hist_backgrounds=backgrounds)
+    assert r"Stat. $\oplus$ syst. unc." not in _legend_labels(axes[0])

@@ -33,7 +33,7 @@ def _max_score_expression(category_inst: Category) -> str:
             "Variable 'max_score' needs a classifier category with a mass "
             f"hypothesis, but got category '{category_inst.name}'"
         )
-    return f"max_score_m_x_{category_inst.x.m_x}_m_y_{category_inst.x.m_y}"
+    return f"max_score_m_x_{category_inst.x.m_x}_m_y_{category_inst.x.m_y}_{category_inst.x.y_decay_mode}_{category_inst.x.h_decay_mode}"
 
 
 def get_control_plot_variables(channel_inst: Channel) -> list[Variable]:

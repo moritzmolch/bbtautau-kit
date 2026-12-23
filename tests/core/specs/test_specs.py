@@ -6,6 +6,7 @@ from xyh.core.specs.specs import (
     Binning,
     Context,
     Dataset,
+    Defines,
     Filter,
     FiltersAndWeights,
     Histogram,
@@ -13,7 +14,6 @@ from xyh.core.specs.specs import (
     Snapshot,
     Spec,
     Weight,
-    WeightProduct,
 )
 
 
@@ -104,13 +104,13 @@ class TestReprs:
             "Weight<name=w, expression=1.5>"
         )
 
-    def test_weight_product_lists_weight_names(self):
-        assert repr(WeightProduct(weights=_weights())) == (
-            "WeightProduct<weights=<w1, w2>>"
+    def test_defines_lists_column_names(self):
+        assert repr(Defines(columns=(("b", "1"), ("a", "2")))) == (
+            "Defines<columns=<a, b>>"
         )
 
-    def test_weight_product_without_weights(self):
-        assert repr(WeightProduct(weights=[])) == "WeightProduct<weights=<>>"
+    def test_defines_without_columns(self):
+        assert repr(Defines(columns=())) == "Defines<columns=<>>"
 
     def test_filters_and_weights(self):
         spec = FiltersAndWeights(
@@ -214,7 +214,7 @@ class TestFrozenAndKeywordOnly:
         [
             (lambda: Filter(name="f", expression="1"), "name"),
             (lambda: Weight(name="w", expression="1"), "expression"),
-            (lambda: WeightProduct(weights=[]), "weights"),
+            (lambda: Defines(columns=()), "columns"),
             (_binning, "bin_edges"),
             (
                 lambda: Context(
@@ -240,7 +240,7 @@ class TestFrozenAndKeywordOnly:
         ids=[
             "filter",
             "weight",
-            "weight-product",
+            "defines",
             "binning",
             "context",
             "dataset",
@@ -255,10 +255,10 @@ class TestFrozenAndKeywordOnly:
         [
             (Filter, ("f", "1")),
             (Weight, ("w", "1")),
-            (WeightProduct, ([],)),
+            (Defines, ((),)),
             (Spec, (1,)),
         ],
-        ids=["filter", "weight", "weight-product", "spec"],
+        ids=["filter", "weight", "defines", "spec"],
     )
     def test_positional_arguments_raise(self, cls, args):
         with pytest.raises(TypeError):
@@ -269,3 +269,40 @@ class TestFrozenAndKeywordOnly:
         b = Filter(name="f", expression="1")
         assert a != b
         assert len({a, b}) == 2
+
+
+class TestDefines:
+    def test_columns_are_sorted_by_name(self):
+        spec = Defines(columns=(("b", "1"), ("a", "2")))
+        assert spec.columns == (("a", "2"), ("b", "1"))
+
+    def test_duplicate_columns_are_removed(self):
+        spec = Defines(columns=(("a", "1"), ("a", "1"), ("b", "2")))
+        assert spec.columns == (("a", "1"), ("b", "2"))
+
+    def test_same_name_with_different_expressions_raises(self):
+        with pytest.raises(ValueError, match="different expressions"):
+            Defines(columns=(("a", "1"), ("a", "2")))
+
+    def test_digest_is_independent_of_column_order(self):
+        a = Defines(columns=(("a", "1"), ("b", "2")))
+        b = Defines(columns=(("b", "2"), ("a", "1")))
+        assert a.digest == b.digest
+
+
+class TestFilterDeferred:
+    def test_filter_is_not_deferred_by_default(self):
+        assert Filter(name="f", expression="1").deferred is False
+
+    def test_deferred_changes_digest(self):
+        a = Filter(name="f", expression="1")
+        b = Filter(name="f", expression="1", deferred=True)
+        assert a.digest != b.digest
+
+
+class TestHistogramWeightColumn:
+    def test_weight_column_defaults_to_none(self):
+        spec = Histogram(
+            binning=_binning(), dataset="d", process="p", variation="v"
+        )
+        assert spec.weight_column is None

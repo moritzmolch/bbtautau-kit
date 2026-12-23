@@ -105,9 +105,8 @@ class TestGraphsToSpecs:
         by_type = _specs_by_type(specs)
         assert set(by_type) == {
             "InputFilesNode",
+            "DefineNode",
             "FilterNode",
-            "WeightNode",
-            "WeightProductNode",
             "HistogramNode",
             "WriteHistogramsNode",
         }
@@ -139,19 +138,27 @@ class TestGraphsToSpecs:
             "channel": "ch",
             "dataset": "ds1",
             "files": {"main": ["ds1.root"]},
+            "files_per_chunk": None,
+            "chunk": None,
         }
 
-    def test_graphs_to_specs_filter_weight_and_product_specs(self, hist_graphs):
+    def test_graphs_to_specs_filter_and_define_specs(self, hist_graphs):
         by_type = _specs_by_type(serialization.graphs_to_specs(hist_graphs))
         assert by_type["FilterNode"][0]["spec"] == {
             "name": "f",
             "expression": "x > 0",
+            "deferred": False,
         }
-        assert by_type["WeightNode"][0]["spec"] == {
-            "name": "w",
-            "expression": "2.0",
-        }
-        assert by_type["WeightProductNode"][0]["spec"] == {"weights": ["w"]}
+        columns = by_type["DefineNode"][0]["spec"]["columns"]
+        weight_names = [n for n in columns if n.startswith("__weight_w__")]
+        assert len(weight_names) == 1
+        assert columns[weight_names[0]] == "2.0"
+        assert [n for n in columns if n.startswith("__total_weight__")]
+
+    def test_graphs_to_specs_histogram_carries_weight_column(self, hist_graphs):
+        by_type = _specs_by_type(serialization.graphs_to_specs(hist_graphs))
+        for node in by_type["HistogramNode"]:
+            assert node["spec"]["weight_column"].startswith("__total_weight__")
 
     def test_graphs_to_specs_histogram_spec_content(
         self, hist_graphs, tmp_path
@@ -164,7 +171,8 @@ class TestGraphsToSpecs:
             and n["spec"]["dataset"] == "ds1"
             and n["spec"]["variation"] == "nominal"
         )
-        assert {k: v for k, v in pt_nominal.items() if k != "output_file"} == {
+        omitted = {"output_file", "weight_column"}
+        assert {k: v for k, v in pt_nominal.items() if k not in omitted} == {
             "campaign": "c",
             "channel": "ch",
             "category": "cat",
@@ -289,3 +297,53 @@ class TestHistogramKeys:
             [_context("ds1")], None, storage, tmp_path
         )
         assert serialization.histogram_keys(graphs) == {}
+
+
+class TestGraphsToSpecsEquivalence:
+    def test_graphs_to_specs_matches_composed_graph_output(self, hist_graphs):
+        from networkx import compose_all
+        from networkx.readwrite import json_graph
+
+        specs = serialization.graphs_to_specs(hist_graphs)
+
+        # Reference: the previous implementation based on `compose_all`
+        combined = compose_all(hist_graphs)
+        from networkx import DiGraph
+
+        reference = DiGraph()
+        for node_hash, attributes in combined.nodes(data=True):
+            node = attributes["node"]
+            reference.add_node(
+                node_hash,
+                type=serialization._TYPE_NAMES[node.operation],
+                spec=serialization._node_spec(node, combined),
+            )
+        reference.add_edges_from(combined.edges)
+        expected = json_graph.node_link_data(reference)
+
+        assert specs["nodes"] == expected["nodes"]
+        assert {(e["source"], e["target"]) for e in specs["edges"]} == {
+            (e["source"], e["target"]) for e in expected["edges"]
+        }
+        assert len(specs["edges"]) == len(expected["edges"])
+
+    def test_graphs_to_specs_overlapping_graphs_list_nodes_once(
+        self, hist_graphs
+    ):
+        specs = serialization.graphs_to_specs(hist_graphs + hist_graphs)
+        ids = [n["id"] for n in specs["nodes"]]
+        assert len(ids) == len(set(ids))
+
+    def test_graphs_to_specs_shares_input_files_spec_per_dataset(
+        self, hist_graphs
+    ):
+        cache = {}
+        nodes = [
+            attrs["node"]
+            for g in hist_graphs
+            for _, attrs in g.nodes(data=True)
+            if attrs["node"].operation == "input_files"
+        ]
+        first = serialization._node_spec(nodes[0], hist_graphs[0], cache)
+        again = serialization._node_spec(nodes[0], hist_graphs[0], cache)
+        assert first is again

@@ -1,7 +1,9 @@
+import os
 from dataclasses import dataclass
 from importlib import import_module
 from typing import Any
 
+from omegaconf import DictConfig, ListConfig, OmegaConf
 from order import Campaign, Channel, UniqueObjectIndex
 
 from ._process_set import ProcessSet
@@ -19,6 +21,48 @@ class Inventory:
     variables: UniqueObjectIndex  # UniqueObjectIndex[Variable]
     process_datasets_map: dict[str, list[str]]
     process_set: ProcessSet
+
+
+# Inventories created by `load_inventory`, keyed by the factory function path,
+# the campaign, the channel and the frozen keyword arguments
+_inventory_cache: dict[tuple, "Inventory"] = {}
+
+
+def _freeze(value: Any) -> Any:
+    """
+    Convert a value into a hashable canonical form.
+
+    Parameters
+    ----------
+    value : Any
+        A (nested) value, possibly containing `DictConfig` and `ListConfig`
+        objects, dictionaries, lists, tuples and sets.
+
+    Returns
+    -------
+    Any
+        A hashable representation. Dictionaries become sorted tuples of
+        key-value pairs, sequences become tuples and sets become sorted
+        tuples. Other values are returned unchanged.
+    """
+
+    if isinstance(value, (DictConfig, ListConfig)):
+        value = OmegaConf.to_container(value, resolve=True)
+    if isinstance(value, dict):
+        return tuple(sorted((str(k), _freeze(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted(_freeze(v) for v in value))
+    return value
+
+
+def clear_inventory_cache() -> None:
+    """
+    Clear the inventories memoized by `load_inventory`.
+    """
+
+    _inventory_cache.clear()
 
 
 def load_inventory(
@@ -48,8 +92,29 @@ def load_inventory(
     Returns
     -------
     Inventory
-        The inventory of analysis objects.
+        The inventory of analysis objects. Inventories are memoized by the
+        factory function path, campaign, channel and keyword arguments, so
+        that repeated calls return the same object, which must not be
+        modified by the callers.
     """
+
+    # Look up the inventory, skipping the cache if the arguments cannot be
+    # frozen into a hashable key. The environment variables that select the
+    # analysis profile and the sample database are part of the key.
+    key = (
+        factory_fn_path,
+        campaign,
+        channel,
+        _freeze(kwargs),
+        os.environ.get("XYH_PROFILE"),
+        os.environ.get("XYH_SAMPLE_DATABASE"),
+    )
+    try:
+        cached = _inventory_cache.get(key)
+    except TypeError:
+        key, cached = None, None
+    if cached is not None:
+        return cached
 
     # Import the factory function
     parts = factory_fn_path.split(".")
@@ -59,6 +124,8 @@ def load_inventory(
 
     # Execute the inventory factory function to get the inventory
     inventory = factory_fn(campaign, channel, **kwargs)
+    if key is not None:
+        _inventory_cache[key] = inventory
 
     return inventory
 

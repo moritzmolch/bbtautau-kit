@@ -6,6 +6,7 @@ defaults:
 - base/artifacts@artifacts
 - base/ntuples@ntuples
 - base/tags@tags
+- base/systematics@systematics
 - base/snapshots_ff@snapshots
 - base/binning@binning
 - inventory: fake_factors
@@ -18,6 +19,14 @@ graph_processing:
   num_workers: 8
   num_threads: 8
   mode: "snapshot"
+  # Maximum number of main ntuple files per graph. Datasets with more files
+  # are split into independent graphs with their own output files, which are
+  # summed when loading. Only in histogram mode. The dataset aux entry
+  # `files_per_chunk` takes precedence. `null` disables.
+  files_per_chunk: null
+  # Whether the graphs are processed. `false` only creates the specs, builds
+  # the graphs and writes their dumps, e.g. for benchmarks and checks.
+  execute: true
 
 # Settings for profiling the graph processing in `run_graphs`
 profiling:
@@ -28,10 +37,12 @@ profiling:
   memory: true        # Memory usage / peak RSS tracking
 
 # Explicitly define input and output files
+ntuple_index_dir: ${artifacts.ntuple_index_dir}
 dataset_specs_file: ${artifacts.dataset_specs_file}
 binning_specs_file: ${artifacts.binning_specs_file}
-filters_and_weights_specs_file: ${artifacts.filters_and_weights_specs_file}
-graph_specs_file: ${artifacts.graph_specs_file}
+filters_and_weights_specs_dir: ${artifacts.filters_and_weights_specs_dir}
+graph_specs_dir: ${artifacts.graph_specs_dir}
+shift_columns_file: ${artifacts.shift_columns_file}
 histogram_keys_file: ${artifacts.histogram_keys_file}
 histograms_output_dir: ${artifacts.histograms_dir}
 snapshots_output_dir: ${artifacts.snapshots_dir}

@@ -30,6 +30,108 @@ def gen_process_insts(
         yield inventory.processes.get(process)
 
 
+def _compile_patterns(patterns: Iterable[str]) -> list[re.Pattern]:
+    """
+    Compile category name patterns.
+
+    Parameters
+    ----------
+    patterns : Iterable[str]
+        Regular expressions for the category names.
+
+    Returns
+    -------
+    list[re.Pattern]
+        The compiled patterns in the order of `patterns`.
+
+    Raises
+    ------
+    ValueError
+        If an entry of `patterns` is not a valid regular expression.
+    """
+
+    # Compile all patterns first, so that malformed ones are reported
+    # independently of the channel
+    compiled = []
+    for pattern in patterns:
+        try:
+            compiled.append(re.compile(pattern))
+        except re.error as e:
+            raise ValueError(
+                f"Category pattern '{pattern}' is not a valid regular "
+                f"expression: {e}"
+            ) from e
+    return compiled
+
+
+def match_category_patterns(
+    channel_inst: Channel,
+    patterns: Iterable[str],
+) -> dict[str, list[Category]]:
+    """
+    Collect the categories of a channel that match each regular expression.
+
+    The categories of the channel (including nested categories) are walked
+    once, independent of the number of patterns.
+
+    Parameters
+    ----------
+    channel_inst : Channel
+        The channel instance.
+
+    patterns : Iterable[str]
+        Regular expressions for the category names.
+
+    Returns
+    -------
+    dict[str, list[Category]]
+        For each pattern, the categories whose names it fully matches in
+        declaration order. Patterns that match nothing map to an empty list.
+
+    Raises
+    ------
+    ValueError
+        If an entry of `patterns` is not a valid regular expression.
+    """
+
+    patterns = list(patterns)
+    compiled = _compile_patterns(patterns)
+
+    matches: dict[str, list[Category]] = {p: [] for p in patterns}
+    for category_inst, _, _ in channel_inst.walk_categories():
+        for pattern, regex in zip(patterns, compiled, strict=True):
+            if regex.fullmatch(category_inst.name):
+                matches[pattern].append(category_inst)
+    return matches
+
+
+def unique_categories(
+    matches: dict[str, list[Category]],
+) -> Generator[Category, None, None]:
+    """
+    Flatten the result of `match_category_patterns` without duplicates.
+
+    Parameters
+    ----------
+    matches : dict[str, list[Category]]
+        The categories matching each pattern.
+
+    Yields
+    ------
+    Category
+        Every category once, ordered by the first matching pattern and then by
+        declaration order.
+    """
+
+    seen = set()
+    for matched in matches.values():
+        for category_inst in matched:
+            if category_inst.name in seen:
+                continue
+            seen.add(category_inst.name)
+            yield category_inst
+
+
 def gen_category_insts(
     channel_inst: Channel,
     patterns: Iterable[str],
@@ -63,29 +165,9 @@ def gen_category_insts(
         If an entry of `patterns` is not a valid regular expression.
     """
 
-    # Compile all patterns first, so that malformed ones are reported
-    # independently of the channel
-    compiled = []
-    for pattern in patterns:
-        try:
-            compiled.append(re.compile(pattern))
-        except re.error as e:
-            raise ValueError(
-                f"Category pattern '{pattern}' is not a valid regular "
-                f"expression: {e}"
-            ) from e
-
-    # All categories of the channel including nested ones
-    category_insts = [c for c, _, _ in channel_inst.walk_categories()]
-
-    seen = set()
-    for pattern in compiled:
-        for category_inst in category_insts:
-            if category_inst.name in seen:
-                continue
-            if pattern.fullmatch(category_inst.name):
-                seen.add(category_inst.name)
-                yield category_inst
+    yield from unique_categories(
+        match_category_patterns(channel_inst, patterns)
+    )
 
 
 def skip_process_in_category(

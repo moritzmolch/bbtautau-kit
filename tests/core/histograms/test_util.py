@@ -103,7 +103,7 @@ class TestLoadAll:
         key = "c/ch/cat/proc/ds/pt__up"
         write_root_file(tmp_path / "h.root", {key: (1.0, 2.0)})
         dump_json({"h.root": [key]}, keys_file)
-        (w,) = util.load_all(keys_file, tmp_path)
+        (w,) = util.load_all(tmp_path)
         assert (w.campaign, w.channel, w.category) == ("c", "ch", "cat")
         assert (w.process, w.dataset) == ("proc", "ds")
         assert (w.variable, w.variation) == ("pt", "up")
@@ -115,7 +115,7 @@ class TestLoadAll:
         key = "c/ch/cat/p/ds/my__var__nominal"
         write_root_file(tmp_path / "h.root", {key: (1.0,)})
         dump_json({"h.root": [key]}, keys_file)
-        (w,) = util.load_all(keys_file, tmp_path)
+        (w,) = util.load_all(tmp_path)
         assert (w.variable, w.variation) == ("my__var", "nominal")
 
     def test_load_all_reads_multiple_files_and_keys(
@@ -127,7 +127,7 @@ class TestLoadAll:
         write_root_file(tmp_path / "a.root", {k1: (1.0,), k2: (2.0,)})
         write_root_file(tmp_path / "b.root", {k3: (3.0,)})
         dump_json({"a.root": [k1, k2], "b.root": [k3]}, keys_file)
-        result = util.load_all(keys_file, tmp_path)
+        result = util.load_all(tmp_path)
         assert [(w.process, w.variable) for w in result] == [
             ("p", "pt"),
             ("p", "eta"),
@@ -139,11 +139,79 @@ class TestLoadAll:
             3.0,
         ]
 
+    def test_load_all_duplicate_keys_in_several_files_are_summed(
+        self, tmp_path, keys_file, write_root_file
+    ):
+        key = "c/ch/cat/p/ds/pt__nominal"
+        other = "c/ch/cat/p/ds/eta__nominal"
+        write_root_file(tmp_path / "a.root", {key: (1.0, 2.0), other: (5.0,)})
+        write_root_file(tmp_path / "b.root", {key: (10.0, 20.0)})
+        write_root_file(tmp_path / "c.root", {key: (100.0, 200.0)})
+        dump_json(
+            {"a.root": [key, other], "b.root": [key], "c.root": [key]},
+            keys_file,
+        )
+        result = util.load_all(tmp_path)
+        assert [w.variable for w in result] == ["pt", "eta"]
+        assert _contents(result[0].histogram) == [111.0, 222.0]
+        assert _contents(result[1].histogram) == [5.0]
+
+    def test_index_histograms_after_load_all_sees_each_key_once(
+        self, tmp_path, keys_file, write_root_file
+    ):
+        key = "c/ch/cat/p/ds/pt__nominal"
+        write_root_file(tmp_path / "a.root", {key: (1.0,)})
+        write_root_file(tmp_path / "b.root", {key: (2.0,)})
+        dump_json({"a.root": [key], "b.root": [key]}, keys_file)
+        index = util.index_histograms(util.load_all(tmp_path))
+        (group,) = index[("c", "ch", "cat", "pt", "nominal")]
+        assert _contents(group.histogram) == [3.0]
+
+    def test_load_all_given_histogram_keys_used_instead_of_keys_file(
+        self, tmp_path, write_root_file
+    ):
+        key = "c/ch/cat/proc/ds/pt__nominal"
+        write_root_file(tmp_path / "h.root", {key: (1.0,)})
+        # No keys file exists in the directory
+        (w,) = util.load_all(tmp_path, histogram_keys={"h.root": [key]})
+        assert (w.process, w.dataset) == ("proc", "ds")
+
+    def test_load_all_given_histogram_keys_still_filtered_by_selection(
+        self, tmp_path, write_root_file
+    ):
+        keys = [
+            "c1/ch/cat/proc/ds/pt__nominal",
+            "c2/ch/cat/proc/ds/pt__nominal",
+        ]
+        write_root_file(tmp_path / "h.root", dict.fromkeys(keys, (1.0,)))
+        result = util.load_all(
+            tmp_path, campaigns=["c2"], histogram_keys={"h.root": keys}
+        )
+        assert [w.campaign for w in result] == ["c2"]
+
+    def test_load_all_variation_patterns_select_matching_variations(
+        self, tmp_path, write_root_file
+    ):
+        keys = [
+            f"c/ch/cat/proc/ds/pt__{v}"
+            for v in ("nominal", "fake_factors", "fake_factors-SUp", "SUp")
+        ]
+        write_root_file(tmp_path / "h.root", dict.fromkeys(keys, (1.0,)))
+        result = util.load_all(
+            tmp_path,
+            variation_patterns=["fake_factors", "fake_factors-*"],
+            histogram_keys={"h.root": keys},
+        )
+        assert sorted(w.variation for w in result) == [
+            "fake_factors",
+            "fake_factors-SUp",
+        ]
+
     def test_load_all_empty_keys_file_returns_empty_list(
         self, tmp_path, keys_file
     ):
         dump_json({}, keys_file)
-        assert util.load_all(keys_file, tmp_path) == []
+        assert util.load_all(tmp_path) == []
 
     @pytest.mark.parametrize(
         "key",
@@ -160,7 +228,7 @@ class TestLoadAll:
         write_root_file(tmp_path / "h.root", {"a/b": (1.0,)})
         dump_json({"h.root": [key]}, keys_file)
         with pytest.raises(ValueError, match="does not match the pattern"):
-            util.load_all(keys_file, tmp_path)
+            util.load_all(tmp_path)
 
     def test_load_all_missing_histogram_raises(
         self, tmp_path, keys_file, write_root_file
@@ -170,7 +238,7 @@ class TestLoadAll:
         )
         dump_json({"h.root": ["c/ch/cat/p/ds/eta__nominal"]}, keys_file)
         with pytest.raises(ValueError, match="eta__nominal.*not found"):
-            util.load_all(keys_file, tmp_path)
+            util.load_all(tmp_path)
 
 
 class TestFilterHistograms:
@@ -286,3 +354,21 @@ class TestAddHistograms:
         total = util.add_histograms([h])
         assert total is not h
         assert _contents(total) == [1.0, 2.0]
+
+
+class TestIndexHistogramsByKey:
+    def test_index_histograms_by_key_maps_full_context_to_wrapper(
+        self, make_wrapper
+    ):
+        w = make_wrapper()
+        index = util.index_histograms_by_key([w])
+        key = (
+            w.campaign,
+            w.channel,
+            w.category,
+            w.variable,
+            w.variation,
+            w.process,
+            w.dataset,
+        )
+        assert index == {key: w}

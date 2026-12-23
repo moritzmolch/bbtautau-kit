@@ -10,6 +10,15 @@ from .jets import bb_pair, jet_vetomap
 from .leptons import ll_pair
 from .triggers import triggers
 
+# Name patterns of filters that are placed at the end of the filter chain.
+# These filters (the classifier output class selection and the tau ID
+# selection, which is replaced by the anti-ID selection in the fake factor
+# variation) are independent of all other filters, i.e. no other filter guards
+# against invalid values for them. Moving them to the end of the chain
+# maximizes the sharing of the common filter prefix between categories and
+# variations without changing the selection.
+DEFERRED_FILTERS = ("clf_*", "tau_id_vs_jet", "tau_antiid_vs_jet")
+
 
 @Wrapper.wrap
 def default_filters(self) -> OrderedDict[str, str]:
@@ -46,12 +55,28 @@ def default_filters(self) -> OrderedDict[str, str]:
         output_class = self.category_inst.x.output_class
         m_x = self.category_inst.x.m_x
         m_y = self.category_inst.x.m_y
+        y_decay_mode = self.category_inst.x.y_decay_mode
+        h_decay_mode = self.category_inst.x.h_decay_mode
         output_class_index = self.category_inst.x.output_class_index
 
         # Select events assigned to this output class
         selections[f"clf_{output_class}"] = (
-            f"max_score_index_m_x_{m_x}_m_y_{m_y} == {output_class_index}"
+            f"max_score_index_m_x_{m_x}_m_y_{m_y}_{y_decay_mode}_{h_decay_mode} == {output_class_index}"
         )
+
+        # Require a minimum score of the predicted output class
+        if self.category_inst.has_aux("min_max_score"):
+            min_max_score = self.category_inst.x.min_max_score
+            selections[f"clf_{output_class}_max_score"] = (
+                f"max_score_m_x_{m_x}_m_y_{m_y}_{y_decay_mode}_{h_decay_mode}"
+                f" > {min_max_score}"
+            )
+
+        # Require a minimum number of medium b-tagged jets, equivalent to
+        # bpair_btag_value_2 passing the medium working point for >= 2
+        if self.category_inst.has_aux("min_n_bjets"):
+            min_n_bjets = self.category_inst.x.min_n_bjets
+            selections["clf_min_n_bjets"] = f"(n_bjets >= {min_n_bjets})"
 
     return selections
 

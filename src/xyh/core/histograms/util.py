@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Collection, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import ROOT
@@ -24,9 +25,16 @@ class TH1Wrapper:
 
 
 def _key_selected(
-    hist_key: str, selection: dict[str, Collection[str] | None]
+    hist_key: str,
+    selection: dict[str, Collection[str] | None],
+    variation_patterns: Collection[str] | None = None,
 ) -> bool:
-    """Whether a histogram key passes the (AND-combined) selection."""
+    """
+    Whether a histogram key passes the (AND-combined) selection.
+
+    `variation_patterns` are `fnmatch` patterns of which one must match the
+    variation.
+    """
     parts = hist_key.split("/")
     if len(parts) != 6 or "__" not in parts[-1]:
         return True  # Malformed, let `load_all` raise
@@ -37,6 +45,10 @@ def _key_selected(
         "variable": variable,
         "variation": variation,
     }
+    if variation_patterns is not None and not any(
+        fnmatchcase(variation, p) for p in variation_patterns
+    ):
+        return False
     return all(
         allowed is None or values[name] in allowed
         for name, allowed in selection.items()
@@ -49,6 +61,8 @@ def load_all(
     channels: Collection[str] | None = None,
     variables: Collection[str] | None = None,
     variations: Collection[str] | None = None,
+    histogram_keys: dict[str, list[str]] | None = None,
+    variation_patterns: Collection[str] | None = None,
 ) -> list[TH1Wrapper]:
     """
     Load all histograms from graph output files of a production campaign.
@@ -69,18 +83,34 @@ def load_all(
         long for large productions. Keys that do not have the expected form
         are never filtered out, so that they still raise.
 
+    histogram_keys : dict[str, list[str]] | None, optional
+        Mapping of output file names to the histogram keys they contain, as
+        stored in `histogram_keys.json.gz`. If given, it is used instead of
+        reading the file, which avoids parsing it again when `load_all` is
+        called repeatedly.
+
+    variation_patterns : Collection[str] | None, optional
+        `fnmatch` patterns of the variations to read, e.g.
+        `["fake_factors", "fake_factors-*"]`. A histogram is read if its
+        variation matches one of the patterns and passes the other
+        selections.
+
     Returns
     -------
     list[TH1Wrapper]
-        A list of `TH1Wrapper` objects.
+        A list of `TH1Wrapper` objects with unique contexts. Histograms with
+        the same key in several files, as produced by chunks of a dataset, are
+        summed. The order is given by the first occurrence of each key.
     """
 
     # Detach ROOT histogram objects from files
     ROOT.TH1.AddDirectory(0)
 
     # Load the histogram keys and corresponding files from the JSON file
-    histogram_keys_file = histograms_dir / "histogram_keys.json.gz"
-    histogram_keys = load_json(histogram_keys_file)
+    if histogram_keys is None:
+        histogram_keys_file = histograms_dir / "histogram_keys.json.gz"
+        histogram_keys = load_json(histogram_keys_file)
+    assert histogram_keys is not None
 
     selection = {
         "campaign": campaigns,
@@ -89,19 +119,28 @@ def load_all(
         "variation": variations,
     }
 
-    histograms = []
+    # Histograms by key, in order of first occurrence. The same key can occur
+    # in several files if a dataset was processed in chunks.
+    loaded: dict[str, list[TH1Wrapper]] = {}
 
     for output_file, hist_keys in histogram_keys.items():
         # Construct the full path of the output file
         output_file_path = histograms_dir / output_file
 
         # Select the keys to read before touching the file
-        hist_keys = [k for k in hist_keys if _key_selected(k, selection)]
+        hist_keys = [
+            k
+            for k in hist_keys
+            if _key_selected(k, selection, variation_patterns)
+        ]
         if not hist_keys:
             continue
 
-        # Open the ROOT file and load all histograms
+        # Open the ROOT file and load all histograms. Python takes ownership
+        # of the file, since closed but never deleted files make every
+        # further `TFile.Open` slower.
         rf = ROOT.TFile.Open(str(output_file_path), "READ")
+        ROOT.SetOwnership(rf, True)
         for hist_key in hist_keys:
             # Get the analysis context from the histogram key, which has the
             # form 'campaign/channel/category/process/dataset/variable__variation'
@@ -121,7 +160,11 @@ def load_all(
                 raise ValueError(
                     f"Histogram {hist_key} not found in {output_file_path}"
                 )
-            histograms.append(
+
+            # Python takes ownership of the detached histogram, so that it
+            # is deleted with its last reference instead of leaking
+            ROOT.SetOwnership(hist, True)
+            loaded.setdefault(hist_key, []).append(
                 TH1Wrapper(
                     campaign=campaign,
                     channel=channel,
@@ -136,7 +179,31 @@ def load_all(
 
         rf.Close()
 
-    return histograms
+    return [_sum_wrappers(wrappers) for wrappers in loaded.values()]
+
+
+def _sum_wrappers(wrappers: list[TH1Wrapper]) -> TH1Wrapper:
+    """
+    Sum wrappers of the same context into one wrapper.
+
+    Parameters
+    ----------
+    wrappers : list[TH1Wrapper]
+        The wrappers of the same context. Must not be empty.
+
+    Returns
+    -------
+    TH1Wrapper
+        The single wrapper itself, or a wrapper holding the sum of the
+        histograms. The input histograms are not modified.
+    """
+
+    if len(wrappers) == 1:
+        return wrappers[0]
+    return replace(
+        wrappers[0],
+        histogram=add_histograms([w.histogram for w in wrappers]),
+    )
 
 
 def filter_histograms(
@@ -398,3 +465,27 @@ def index_histograms(
         key = (h.campaign, h.channel, h.category, h.variable, h.variation)
         index.setdefault(key, []).append(h)
     return index
+
+
+def index_histograms_by_key(
+    histograms: list[TH1Wrapper],
+) -> dict[tuple[str, str, str, str, str, str, str], TH1Wrapper]:
+    """
+    Index histograms by their full context.
+
+    The key is (campaign, channel, category, variable, variation, process,
+    dataset), so that a lookup replaces a linear scan as done by
+    `get_histogram`. If several histograms share a key, the last one is kept.
+    """
+    return {
+        (
+            h.campaign,
+            h.channel,
+            h.category,
+            h.variable,
+            h.variation,
+            h.process,
+            h.dataset,
+        ): h
+        for h in histograms
+    }

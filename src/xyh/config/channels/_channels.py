@@ -8,7 +8,10 @@ from xyh.config.channels._categories_base import (
     add_base_category,
     add_ff_presel_category,
 )
-from xyh.config.channels._categories_clf import add_clf_categories
+from xyh.config.channels._categories_clf import (
+    add_clf_categories,
+    add_clf_high_score_categories,
+)
 from xyh.config.channels._categories_jets import add_jet_categories
 
 # Channel for electron+hadronic tau final state
@@ -95,3 +98,7 @@ for channel_inst in [ch_et, ch_mt, ch_tt, ch_em, ch_ee, ch_mm]:
 
     # Add classifier categories to each channel
     add_clf_categories(channel_inst)
+
+    # Add fixed high classifier score categories (channels with NN friends)
+    if channel_inst.name in ("et", "mt", "tt"):
+        add_clf_high_score_categories(channel_inst)

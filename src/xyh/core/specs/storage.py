@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from xyh.core.specs.specs import (
     Binning,
     Context,
@@ -7,6 +9,7 @@ from xyh.core.specs.specs import (
     Histogram,
     Weight,
 )
+from xyh.core.systematics import substitute_columns
 
 
 class SpecsStorage:
@@ -48,6 +51,18 @@ class SpecsStorage:
                 s.variation,
             ): s.weights
             for s in filters_and_weights_specs
+        }
+        self._column_map_lookup = {
+            (
+                s.campaign,
+                s.channel,
+                s.category,
+                s.dataset,
+                s.process,
+                s.variation,
+            ): dict(s.column_map)
+            for s in filters_and_weights_specs
+            if s.column_map
         }
         self._variables_lookup: dict[tuple[str, str, str], list[str]] = {}
         for s in binning_specs:
@@ -197,6 +212,11 @@ class SpecsStorage:
         variable: str
             The variable for which the histogram specification is requested.
 
+        In a shifted context, the binning expression is rewritten with the
+        column map of the context, so that the variable is filled with the
+        shifted columns. If the variable does not use any shifted column, the
+        binning is unchanged.
+
         Returns
         -------
         Histogram
@@ -204,15 +224,34 @@ class SpecsStorage:
             variable.
         """
 
+        binning = self._binning_specs_lookup[
+            (
+                context.campaign,
+                context.channel,
+                context.category,
+                variable,
+            )
+        ]
+
+        # Rewrite the expression of the variable in shifted contexts
+        column_map = self._column_map_lookup.get(
+            (
+                context.campaign,
+                context.channel,
+                context.category,
+                context.dataset,
+                context.process,
+                context.variation,
+            )
+        )
+        if column_map:
+            expression = binning.expression or binning.variable
+            shifted = substitute_columns(expression, column_map)
+            if shifted != expression:
+                binning = replace(binning, expression=shifted)
+
         return Histogram(
-            binning=self._binning_specs_lookup[
-                (
-                    context.campaign,
-                    context.channel,
-                    context.category,
-                    variable,
-                )
-            ],
+            binning=binning,
             dataset=context.dataset,
             process=context.process,
             variation=context.variation,

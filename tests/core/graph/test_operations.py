@@ -1,5 +1,6 @@
 import logging
 import os
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -8,7 +9,7 @@ import pytest
 from xyh.core.graph import operations
 from xyh.core.graph.artifacts import Artifacts
 from xyh.core.graph.node import Node, Output
-from xyh.core.specs.specs import HistogramsOutput, Snapshot, Spec
+from xyh.core.specs.specs import Defines, HistogramsOutput, Snapshot, Spec
 
 
 @pytest.fixture
@@ -128,116 +129,85 @@ class TestFilter:
             operations.filter(node, artifacts)
 
 
-class TestWeight:
-    def test_weight_defines_prefixed_column(
-        self, artifacts, make_dataset, make_weight
-    ):
-        df = MagicMock()
-        parent = _with_parent(artifacts, make_dataset, df)
-        node = Node(
-            operation="weight",
-            data=make_weight(name="sf", expression="a * b"),
-            parents=(parent,),
-        )
-        arts = operations.weight(node, artifacts)
-        df.Define.assert_called_once_with("__weight_sf", "a * b")
-        assert arts.data_frame is df.Define.return_value
-
-    def test_weight_declares_helper_functions_of_expression(
-        self, artifacts, make_dataset, make_weight, monkeypatch
-    ):
-        ensure_declared = MagicMock()
-        monkeypatch.setattr(operations, "ensure_declared", ensure_declared)
-        parent = _with_parent(artifacts, make_dataset, MagicMock())
-        node = Node(
-            operation="weight",
-            data=make_weight(expression="sf(a)"),
-            parents=(parent,),
-        )
-        operations.weight(node, artifacts)
-        ensure_declared.assert_called_once_with("sf(a)")
-
-    def test_weight_without_parent_raises(self, artifacts, make_weight):
-        node = Node(operation="weight", data=make_weight())
-        with pytest.raises(ValueError, match="exactly one parent"):
-            operations.weight(node, artifacts)
-
-
-class TestWeightProduct:
+class TestDefine:
     @staticmethod
-    def _node(artifacts, make_dataset, columns, weights):
-        from xyh.core.specs.specs import WeightProduct
-
+    def _node(artifacts, make_dataset, columns):
         df = MagicMock()
-        df.GetColumnNames.return_value = columns
         parent = _with_parent(artifacts, make_dataset, df)
         node = Node(
-            operation="weight_product",
-            data=WeightProduct(weights=weights),
+            operation="define",
+            data=Defines(columns=columns),
             parents=(parent,),
         )
         return node, df
 
-    def test_weight_product_multiplies_prefixed_columns(
-        self, artifacts, make_dataset, make_weight
-    ):
-        weights = [make_weight(name="a"), make_weight(name="b")]
-        node, df = self._node(
-            artifacts, make_dataset, ["__weight_a", "__weight_b", "x"], weights
-        )
-        arts = operations.weight_product(node, artifacts)
-        df.Define.assert_called_once_with(
-            operations.TOTAL_WEIGHT_NAME, "__weight_a * __weight_b"
-        )
-        assert arts.data_frame is df.Define.return_value
-
-    def test_weight_product_single_weight_no_operator(
-        self, artifacts, make_dataset, make_weight
+    def test_define_defines_each_column_with_expression(
+        self, artifacts, make_dataset
     ):
         node, df = self._node(
-            artifacts, make_dataset, ["__weight_a"], [make_weight(name="a")]
+            artifacts, make_dataset, (("b", "x * 2"), ("a", "x + 1"))
         )
-        operations.weight_product(node, artifacts)
-        df.Define.assert_called_once_with(
-            operations.TOTAL_WEIGHT_NAME, "__weight_a"
-        )
+        arts = operations.define(node, artifacts)
+        assert [c.args for c in df.Define.call_args_list] == [("a", "x + 1")]
+        assert [
+            c.args for c in df.Define.return_value.Define.call_args_list
+        ] == [("b", "x * 2")]
+        assert arts.data_frame is df.Define.return_value.Define.return_value
 
-    def test_weight_product_no_weights_defines_one(
-        self, artifacts, make_dataset, caplog
+    def test_define_declares_helper_functions_of_expressions(
+        self, artifacts, make_dataset, monkeypatch
     ):
-        node, df = self._node(artifacts, make_dataset, [], [])
-        with caplog.at_level(logging.DEBUG, logger=operations.__name__):
-            operations.weight_product(node, artifacts)
-        df.Define.assert_called_once_with(operations.TOTAL_WEIGHT_NAME, "1")
-        assert "No weight columns found" in caplog.text
-
-    def test_weight_product_missing_columns_raises(
-        self, artifacts, make_dataset, make_weight
-    ):
-        weights = [make_weight(name="a"), make_weight(name="b")]
-        node, df = self._node(artifacts, make_dataset, ["__weight_a"], weights)
-        with pytest.raises(ValueError, match="__weight_a, __weight_b"):
-            operations.weight_product(node, artifacts)
-        df.Define.assert_not_called()
-
-    def test_weight_product_unprefixed_column_not_accepted(
-        self, artifacts, make_dataset, make_weight
-    ):
+        ensure_declared = MagicMock()
+        monkeypatch.setattr(operations, "ensure_declared", ensure_declared)
         node, _ = self._node(
-            artifacts, make_dataset, ["a"], [make_weight(name="a")]
+            artifacts, make_dataset, (("a", "sf(a)"), ("b", "sg(b)"))
         )
-        with pytest.raises(ValueError, match="Not all weight columns"):
-            operations.weight_product(node, artifacts)
+        operations.define(node, artifacts)
+        assert [c.args for c in ensure_declared.call_args_list] == [
+            ("sf(a)",),
+            ("sg(b)",),
+        ]
 
-    def test_weight_product_without_parent_raises(self, artifacts):
-        from xyh.core.specs.specs import WeightProduct
+    def test_define_without_columns_returns_parent_data_frame(
+        self, artifacts, make_dataset
+    ):
+        node, df = self._node(artifacts, make_dataset, ())
+        arts = operations.define(node, artifacts)
+        df.Define.assert_not_called()
+        assert arts.data_frame is df
 
-        node = Node(
-            operation="weight_product",
-            data=WeightProduct(weights=[]),
+    def test_define_orders_dependent_columns_after_their_inputs(
+        self, artifacts, make_dataset
+    ):
+        node, df = self._node(
+            artifacts, make_dataset, (("__a", "__z + 1"), ("__z", "x"))
         )
+        operations.define(node, artifacts)
+        assert df.Define.call_args.args[0] == "__z"
+
+    def test_order_defines_cyclic_dependencies_raise(self):
+        with pytest.raises(ValueError, match="Cyclic"):
+            operations._order_defines((("a", "b"), ("b", "a")))
+
+    def test_define_without_parent_raises(self, artifacts):
+        node = Node(operation="define", data=Defines(columns=()))
         with pytest.raises(ValueError, match="exactly one parent"):
-            operations.weight_product(node, artifacts)
+            operations.define(node, artifacts)
+
+    def test_define_on_real_data_frame_defines_columns(
+        self, artifacts, make_dataset
+    ):
+        ROOT = pytest.importorskip("ROOT")
+        df = ROOT.RDataFrame(10).Define("x", "(double)rdfentry_")
+        parent = _with_parent(artifacts, make_dataset, df)
+        node = Node(
+            operation="define",
+            data=Defines(columns=(("__w", "x * 2.0"), ("__t", "__w + 1.0"))),
+            parents=(parent,),
+        )
+        result = operations.define(node, artifacts).data_frame
+        assert result.HasColumn("__w")
+        assert result.Sum("__t").GetValue() == pytest.approx(100.0)
 
 
 class TestHistogram:
@@ -245,6 +215,7 @@ class TestHistogram:
     def _node(artifacts, make_dataset, spec):
         df = MagicMock()
         parent = _with_parent(artifacts, make_dataset, df)
+        spec = replace(spec, weight_column="__total_weight__abc")
         node = Node(operation="histogram", data=spec, parents=(parent,))
         return node, df
 
@@ -259,7 +230,7 @@ class TestHistogram:
         assert model[2] == 2
         np.testing.assert_array_equal(model[3], [0.0, 1.0, 3.0])
         assert column == "pt"
-        assert weight == operations.TOTAL_WEIGHT_NAME
+        assert weight == "__total_weight__abc"
         assert arts.lazy_hist is df.Histo1D.return_value
         assert arts.data_frame is df
 
@@ -299,6 +270,25 @@ class TestHistogram:
         df.Define.assert_not_called()
         assert df.Histo1D.call_args.args[1] == "pt"
 
+    def test_histogram_identifier_expression_of_existing_column_is_used(
+        self, artifacts, make_dataset, make_histogram
+    ):
+        spec = make_histogram(expression="other")
+        node, df = self._node(artifacts, make_dataset, spec)
+        df.HasColumn.return_value = True
+        operations.histogram(node, artifacts)
+        df.Define.assert_not_called()
+        assert df.Histo1D.call_args.args[1] == "other"
+
+    def test_histogram_identifier_expression_of_missing_column_is_defined(
+        self, artifacts, make_dataset, make_histogram
+    ):
+        spec = make_histogram(expression="other")
+        node, df = self._node(artifacts, make_dataset, spec)
+        df.HasColumn.return_value = False
+        operations.histogram(node, artifacts)
+        df.Define.assert_called_once_with("__private__pt", "other")
+
     def test_histogram_integer_bin_edges_are_converted_to_float(
         self, artifacts, make_dataset, make_histogram
     ):
@@ -307,6 +297,16 @@ class TestHistogram:
         operations.histogram(node, artifacts)
         edges = df.Histo1D.call_args.args[0][3]
         assert edges.dtype == np.float64
+
+    def test_histogram_without_weight_column_raises(
+        self, artifacts, make_dataset, make_histogram
+    ):
+        parent = _with_parent(artifacts, make_dataset, MagicMock())
+        node = Node(
+            operation="histogram", data=make_histogram(), parents=(parent,)
+        )
+        with pytest.raises(ValueError, match="weight column"):
+            operations.histogram(node, artifacts)
 
     def test_histogram_without_parent_raises(self, artifacts, make_histogram):
         node = Node(operation="histogram", data=make_histogram())
@@ -319,9 +319,8 @@ class TestGetOperationFn:
         "name",
         [
             "input_files",
+            "define",
             "filter",
-            "weight",
-            "weight_product",
             "histogram",
             "write_histograms",
             "snapshot",
@@ -410,7 +409,16 @@ class TestWriteHistograms:
         node, *_ = setup
         operations.write_histograms(node, artifacts)
         root_file = root.TFile.Open.return_value
-        root_file.GetDirectory.assert_called_with("c/ch/cat/p/ds")
+        assert root_file.mkdir.call_args.args[0] == "c/ch/cat/p/ds"
+
+    def test_write_histograms_looks_up_each_directory_once(
+        self, root, artifacts, setup
+    ):
+        node, *_ = setup
+        operations.write_histograms(node, artifacts)
+        root_file = root.TFile.Open.return_value
+        assert root_file.mkdir.call_count == 1
+        assert root_file.mkdir.call_args.args[0] == "c/ch/cat/p/ds"
 
     def test_write_histograms_sets_name_and_title_from_variable_variation(
         self, root, artifacts, setup
@@ -434,7 +442,7 @@ class TestWriteHistograms:
     ):
         node, _, _, lazies = setup
         operations.write_histograms(node, artifacts)
-        directory = root.TFile.Open.return_value.GetDirectory.return_value
+        directory = root.TFile.Open.return_value.mkdir.return_value
         wrote_via_dir = directory.WriteObject.called
         assert directory.cd.called or wrote_via_dir
 
@@ -442,6 +450,13 @@ class TestWriteHistograms:
         node, *_ = setup
         operations.write_histograms(node, artifacts)
         root.TFile.Open.return_value.Close.assert_called_once_with()
+
+    def test_write_histograms_returns_no_histograms(
+        self, root, artifacts, setup
+    ):
+        node, *_ = setup
+        result = operations.write_histograms(node, artifacts)
+        assert result == {}
 
 
 @pytest.fixture
@@ -455,7 +470,15 @@ def root_mock(monkeypatch):
 
 class TestSnapshot:
     @staticmethod
-    def _node(artifacts, make_dataset, tmp_path, columns=None, df=None):
+    def _node(
+        artifacts,
+        make_dataset,
+        tmp_path,
+        columns=None,
+        df=None,
+        total_weight_column=None,
+        weight_columns=(),
+    ):
         df = MagicMock() if df is None else df
         parent = _with_parent(artifacts, make_dataset, df)
         out = tmp_path / "sub" / "dir" / "snap.root"
@@ -469,6 +492,8 @@ class TestSnapshot:
                 process="p",
                 variation="nominal",
                 columns=columns,
+                total_weight_column=total_weight_column,
+                weight_columns=weight_columns,
             ),
             parents=(parent,),
             outputs={"snapshot_file": Output(path=str(out))},
@@ -496,6 +521,43 @@ class TestSnapshot:
         )
         assert arts.lazy_snapshot is df.Snapshot.return_value
         assert arts.data_frame is df
+
+    def test_snapshot_defines_total_weight_and_weights(
+        self, root_mock, artifacts, make_dataset, tmp_path
+    ):
+        node, df, _ = self._node(
+            artifacts,
+            make_dataset,
+            tmp_path,
+            total_weight_column="__total_weight__abc",
+            weight_columns=(("w1", "__weight_w1__def"),),
+        )
+        df.Define.return_value = df
+        df.GetColumnNames.return_value = ["a"]
+        operations.snapshot(node, artifacts)
+        assert [c.args for c in df.Define.call_args_list] == [
+            ("__total_weight", "__total_weight__abc"),
+            ("__weight_w1", "__weight_w1__def"),
+        ]
+
+    def test_snapshot_excludes_hashed_internal_columns(
+        self, root_mock, artifacts, make_dataset, tmp_path
+    ):
+        node, df, _ = self._node(artifacts, make_dataset, tmp_path)
+        df.GetColumnNames.return_value = [
+            "a",
+            "__total_weight",
+            "__weight_w1",
+            "__weight_w1__0123456789",
+            "__weight_a__b__abcdef0123",
+            "__total_weight__abcdef0123",
+        ]
+        operations.snapshot(node, artifacts)
+        assert df.Snapshot.call_args.args[2] == [
+            "a",
+            "__total_weight",
+            "__weight_w1",
+        ]
 
     def test_snapshot_columns_none_keeps_all_columns(
         self, root_mock, artifacts, make_dataset, tmp_path
@@ -554,6 +616,31 @@ class TestSnapshot:
             operations.snapshot(node, artifacts)
         assert df.Snapshot.call_args.args[2] == ["a"]
         assert "Ignoring column b" in caplog.text
+
+    def test_snapshot_on_real_data_frame_writes_conventional_columns(
+        self, artifacts, make_dataset, tmp_path
+    ):
+        ROOT = pytest.importorskip("ROOT")
+        df = ROOT.RDataFrame(5).Define("x", "(double)rdfentry_")
+        df = df.Define("__weight_w__0123456789", "2.0")
+        df = df.Define("__total_weight__abcdef0123", "__weight_w__0123456789")
+        node, _, out = self._node(
+            artifacts,
+            make_dataset,
+            tmp_path,
+            df=df,
+            total_weight_column="__total_weight__abcdef0123",
+            weight_columns=(("w", "__weight_w__0123456789"),),
+        )
+        arts = operations.snapshot(node, artifacts)
+        arts.lazy_snapshot.GetValue()
+        written = ROOT.RDataFrame("ntuple", str(out))
+        assert sorted(str(c) for c in written.GetColumnNames()) == [
+            "__total_weight",
+            "__weight_w",
+            "x",
+        ]
+        assert written.Sum("__total_weight").GetValue() == pytest.approx(10.0)
 
     def test_snapshot_without_parent_raises(self, artifacts, tmp_path):
         node = Node(
@@ -712,3 +799,19 @@ class TestWriteBinning:
         )
         with pytest.raises(KeyError):
             operations.write_binning(node, artifacts)
+
+
+class TestRealRootHistogram:
+    def test_write_histograms_real_root_keeps_directory_layout(self, tmp_path):
+        ROOT = pytest.importorskip("ROOT")
+        hist = ROOT.TH1D("h", "h", 2, 0.0, 2.0)
+        root_file = ROOT.TFile.Open(str(tmp_path / "t.root"), "RECREATE")
+        first = root_file.mkdir("a/b/c", "", True)
+        second = root_file.mkdir("a/b/c", "", True)
+        first.cd()
+        hist.Write()
+        root_file.Close()
+        assert first == second
+        check = ROOT.TFile.Open(str(tmp_path / "t.root"))
+        assert check.Get("a/b/c/h") is not None
+        check.Close()

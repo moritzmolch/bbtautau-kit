@@ -67,6 +67,9 @@ def append(
 
 
 class BaseVariation(metaclass=ABCMeta):
+    # Name of the variation, set by the `variation` decorator
+    name: str
+
     def __init__(
         self,
         *args,

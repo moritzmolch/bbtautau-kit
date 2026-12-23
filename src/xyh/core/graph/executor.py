@@ -1,11 +1,15 @@
 import logging
 import multiprocessing
-from concurrent.futures import as_completed
+import resource
+import time
+from collections.abc import Callable, Sequence
+from concurrent.futures import FIRST_COMPLETED, wait
+from typing import Protocol
 
 import ROOT
 from networkx import DiGraph, topological_sort
 
-from xyh.core.graph.artifacts import Artifacts, ArtifactsStore
+from xyh.core.graph.artifacts import ArtifactsStore
 from xyh.core.graph.operations import get_operation_fn
 from xyh.core.parallel import (
     _process_pool,
@@ -13,37 +17,6 @@ from xyh.core.parallel import (
 
 # Set up logging
 logger = logging.getLogger(__name__)
-
-
-def _subgraph_label(graph: DiGraph) -> str:
-    """
-    Return a human-readable label for a subgraph.
-
-    The label is built from the campaign, channel, and dataset of the
-    `input_files` nodes of the subgraph.
-
-    Parameters
-    ----------
-    graph : DiGraph
-        The subgraph to label.
-
-    Returns
-    -------
-    str
-        The label of the subgraph.
-    """
-
-    labels = sorted(
-        {
-            f"campaign='{n.data.campaign}', channel='{n.data.channel}', "
-            f"dataset='{n.data.dataset}'"
-            for n in (d["node"] for _, d in graph.nodes(data=True))
-            if n.operation == "input_files"
-        }
-    )
-    if not labels:
-        return "subgraph without input files"
-    return "; ".join(labels)
 
 
 def _prune_graph(graph: DiGraph) -> DiGraph:
@@ -86,120 +59,260 @@ def _prune_graph(graph: DiGraph) -> DiGraph:
         ):
             required.add(node_hash)
 
+    # Avoid copying the graph if all nodes are required
+    if len(required) == graph.number_of_nodes():
+        return graph
+
     return graph.subgraph(required).copy()
 
 
-def _execute_graph(graph: DiGraph, num_threads: int = 1) -> list[Artifacts]:
+_WRITE_OPERATIONS = {"write_histograms", "write_snapshots", "write_binning"}
+
+_LEAF_OPERATIONS = {"histogram", "snapshot", "binning"}
+
+_MAX_LEAF_NODES_REPORTED = 3
+
+
+def _leaf_node_infos(graph: DiGraph) -> list[dict[str, str]]:
+    """
+    Describe the first few histogram, snapshot, and binning nodes of a graph.
+
+    Parameters
+    ----------
+    graph : DiGraph
+        The directed graph to describe.
+
+    Returns
+    -------
+    list[dict[str, str]]
+        Dictionaries with campaign, channel, category, dataset, process, and
+        variation of at most `_MAX_LEAF_NODES_REPORTED` nodes.
+    """
+
+    infos = []
+    for _, attrs in graph.nodes(data=True):
+        node = attrs["node"]
+        if node.operation not in _LEAF_OPERATIONS:
+            continue
+
+        # Histogram and binning specs carry the campaign, channel, and
+        # category in their binning spec
+        data = node.data
+        source = getattr(data, "binning", data)
+        infos.append(
+            {
+                "campaign": source.campaign,
+                "channel": source.channel,
+                "category": source.category,
+                "dataset": data.dataset,
+                "process": data.process,
+                "variation": data.variation,
+            }
+        )
+        if len(infos) >= _MAX_LEAF_NODES_REPORTED:
+            break
+
+    return infos
+
+
+def _init_worker_mt(num_threads: int) -> None:
+    """
+    Enable ROOT implicit multi-threading once in a worker process.
+
+    Parameters
+    ----------
+    num_threads : int
+        The number of threads. Nothing is done for `num_threads <= 1`.
+    """
+
+    if num_threads > 1:
+        ROOT.EnableImplicitMT(num_threads)
+
+
+def _execute_graph(graph: DiGraph) -> dict:
     """
     Execute a single directed graph and store artifacts for each node.
+
+    The time of all `write_*` operations is reported as `"run"`, because they
+    trigger the event loop. The time of all other operations is reported as
+    `"declare"`.
 
     Parameters
     ----------
     graph : DiGraph
         The directed graph to execute.
 
-    num_threads : int, optional
-        The number of threads to use for parallel `ROOT` processing. (default:
-        1)
+    Returns
+    -------
+    dict
+        A small, picklable profiling dictionary with the keys `"times_s"`,
+        `"memory"`, `"leaf_nodes"`, `"n_leaf_nodes"`, `"n_nodes"`, and
+        `"events_processed"`.
     """
 
-    # Enable multi-threading in ROOT if num_threads > 1
-    if num_threads > 1:
-        ROOT.EnableImplicitMT(num_threads)
+    times = {"declare": 0.0, "run": 0.0, "write": 0.0}
+    start = time.perf_counter()
 
-    try:
-        # Artifacts of all output nodes of this graph
-        artifacts_store = ArtifactsStore()
+    # Artifacts of all output nodes of this graph
+    artifacts_store = ArtifactsStore()
 
-        for node_hash in topological_sort(graph):
-            # Get the node object
-            node = graph.nodes[node_hash]["node"]
+    for node_hash in topological_sort(graph):
+        # Get the node object
+        node = graph.nodes[node_hash]["node"]
 
-            # Get artifacts from parent nodes
-            input_artifacts = artifacts_store.get(
-                *graph.predecessors(node_hash)
-            )
+        # Get artifacts from parent nodes
+        input_artifacts = artifacts_store.get(*graph.predecessors(node_hash))
 
-            # Get the operation function and execute it
-            operation = get_operation_fn(node)
-            output_artifacts = operation(node, input_artifacts)
+        # Get the operation function and execute it
+        operation = get_operation_fn(node)
+        op_start = time.perf_counter()
+        output_artifacts = operation(node, input_artifacts)
+        key = "run" if node.operation in _WRITE_OPERATIONS else "declare"
+        times[key] += time.perf_counter() - op_start
 
-            # Put the output artifacts into the store
-            artifacts_store.put(node_hash, output_artifacts)
+        # Put the output artifacts into the store
+        artifacts_store.put(node_hash, output_artifacts)
 
-        # Get artifacts and output files of leaves
-        leaf_hashes = [n for n in graph.nodes if graph.out_degree(n) == 0]
+    # Assemble the profiling information, which is cheap to transfer
+    times["total"] = time.perf_counter() - start
+    leaf_nodes = _leaf_node_infos(graph)
+    n_leaf_nodes = sum(
+        1
+        for _, d in graph.nodes(data=True)
+        if d["node"].operation in _LEAF_OPERATIONS
+    )
+    return {
+        "times_s": {k: round(v, 3) for k, v in times.items()},
+        "memory": {
+            "rss_mb_end": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            / 1024.0
+        },
+        "leaf_nodes": leaf_nodes,
+        "n_leaf_nodes": n_leaf_nodes,
+        "n_nodes": graph.number_of_nodes(),
+        "events_processed": 0,
+    }
 
-    finally:
-        # Disable multi-threading in ROOT after execution
-        if num_threads > 1:
-            ROOT.DisableImplicitMT()
 
-    return list(artifacts_store.get(*leaf_hashes).values())
+class Job(Protocol):
+    """A job for `execute`, which is submitted by its cost."""
+
+    @property
+    def cost(self) -> int: ...
+
+    @property
+    def label(self) -> str: ...
 
 
-def execute(
-    graphs: list[DiGraph],
-    num_workers: int = 1,
-    num_threads: int = 1,
-) -> list[Artifacts]:
+def _init_worker(
+    num_threads: int,
+    initializer: Callable[..., None] | None,
+    initargs: tuple,
+) -> None:
     """
-    Execute the given list of disjoint processing graphs.
+    Initialize a worker process of the pool.
 
     Parameters
     ----------
-    graphs : list[DiGraph]
-        List of disjoint processing graphs to execute.
+    num_threads : int
+        The number of threads, see `_init_worker_mt`.
+
+    initializer : Callable[..., None] | None
+        Function that is called with `initargs` afterwards.
+
+    initargs : tuple
+        The arguments of `initializer`.
+    """
+
+    _init_worker_mt(num_threads)
+    if initializer is not None:
+        initializer(*initargs)
+
+
+def execute[J: Job, R](
+    jobs: Sequence[J],
+    run_job: Callable[[J], R],
+    num_workers: int = 1,
+    num_threads: int = 1,
+    initializer: Callable[..., None] | None = None,
+    initargs: tuple = (),
+    on_result: Callable[[J, R], None] | None = None,
+) -> list[R]:
+    """
+    Run independent jobs, the most expensive first.
+
+    A failing job raises its exception in this process. Finished jobs are
+    not retained, only their results.
+
+    Parameters
+    ----------
+    jobs : Sequence[J]
+        The jobs. The most expensive jobs are submitted first (stable).
+
+    run_job : Callable[[J], R]
+        Function that runs a job. For several workers, it and the jobs must be
+        picklable.
 
     num_workers : int, optional
-        The number of workers to use for parallel execution. (default: 1)
+        The number of workers. One worker runs the jobs in this process.
+        (default: 1)
 
     num_threads : int, optional
         The number of threads to use for each worker. (default: 1)
+
+    initializer : Callable[..., None] | None, optional
+        Function that is called once in each worker process with `initargs`.
+        (default: `None`)
+
+    initargs : tuple, optional
+        The arguments of `initializer`. (default: `()`)
+
+    on_result : Callable[[J, R], None] | None, optional
+        Called in this process with each finished job and its result.
+        (default: `None`)
+
+    Returns
+    -------
+    list[R]
+        The results in the order the jobs finished.
     """
 
-    # Prune graphs to remove output nodes, for which the outputs already exist
-    pruned_graphs = [
-        g
-        for g in (_prune_graph(graph) for graph in graphs)
-        if g.number_of_nodes() > 0
-    ]
-    n_graphs = len(pruned_graphs)
+    # Submit the most expensive jobs first to avoid long tails (stable)
+    ordered = sorted(jobs, key=lambda job: job.cost, reverse=True)
+    n_jobs = len(ordered)
+    results: list[R] = []
 
-    # Processing artifacts of all output nodes of all graphs
-    artifacts = []
+    def finish(job: J, result: R) -> None:
+        results.append(result)
+        if on_result is not None:
+            on_result(job, result)
+        logger.info(f"Completed job {len(results)}/{n_jobs}: {job.label}")
 
     if num_workers == 1:
-        # For a single worker, execute graphs sequentially
-        for i, graph in enumerate(pruned_graphs):
-            artifacts.extend(_execute_graph(graph, num_threads=num_threads))
-            label = _subgraph_label(graph)
-            logger.info(
-                f"Completed execution of subgraph {i + 1}/{n_graphs}: {label}"
-            )
+        # For a single worker, run the jobs sequentially with multi-threading
+        # enabled once for all jobs
+        _init_worker_mt(num_threads)
+        try:
+            for job in ordered:
+                finish(job, run_job(job))
+        finally:
+            if num_threads > 1:
+                ROOT.DisableImplicitMT()
 
     else:
         # For multiple workers, set up a multiprocessing pool
         with _process_pool(
             max_workers=num_workers,
             mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_worker,
+            initargs=(num_threads, initializer, initargs),
         ) as pool:
-            # Submit all graphs to the pool for execution
-            futures = {
-                pool.submit(
-                    _execute_graph,
-                    graph,
-                    num_threads=num_threads,
-                ): graph
-                for graph in pruned_graphs
-            }
+            pending = {pool.submit(run_job, job): job for job in ordered}
 
-            # Collect results as they complete
-            for i, future in enumerate(as_completed(futures)):
-                artifacts.extend(future.result())
-                label = _subgraph_label(futures[future])
-                logger.info(
-                    f"Completed execution of subgraph {i + 1}/{n_graphs}: {label}"
-                )
+            # Collect the results as the jobs finish and drop the futures
+            while pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    finish(pending.pop(future), future.result())
 
-    return artifacts
+    return results

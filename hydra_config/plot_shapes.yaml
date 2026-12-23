@@ -4,6 +4,7 @@ defaults:
 - base/artifacts@artifacts
 - base/ntuples@ntuples
 - base/tags@tags
+- base/systematics@systematics
 - inventory: default
 - _self_
 
@@ -18,3 +19,8 @@ num_workers: 8
 # Set image extensions
 control_plots:
   extensions: ["png", "pdf"]
+  # Draw the band of systematic uncertainties: the shape shifts from the merged
+  # histograms selected by `systematics.include/exclude`, plus the lnN
+  # normalizations with values, added in quadrature to the statistical
+  # uncertainties. `systematics.enabled` is irrelevant for plotting.
+  systematics: false

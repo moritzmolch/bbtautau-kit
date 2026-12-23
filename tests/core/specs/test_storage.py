@@ -184,3 +184,49 @@ class TestEmptyStorage:
             storage.get_variables(context)
         with pytest.raises(KeyError):
             storage.get_histogram_spec(context, "pt")
+
+
+class TestHistogramSpecInShiftedContext:
+    @staticmethod
+    def _storage(column_map, expression=None, variable="pt"):
+        faw = FiltersAndWeights(
+            campaign="c",
+            channel="tt",
+            category="cat",
+            process="p",
+            dataset="d",
+            variation="sUp",
+            filters=[],
+            weights=[],
+            column_map=column_map,
+        )
+        binning = Binning(
+            campaign="c",
+            channel="tt",
+            category="cat",
+            variable=variable,
+            expression=expression,
+            bin_edges=[0.0, 1.0],
+        )
+        return SpecsStorage([], [faw], [binning])
+
+    def test_variable_name_is_replaced_by_shifted_column(self):
+        storage = self._storage((("pt", "pt__sUp"),))
+        histogram = storage.get_histogram_spec(_context(variation="sUp"), "pt")
+        assert histogram.binning.expression == "pt__sUp"
+        assert histogram.binning.variable == "pt"
+
+    def test_expression_is_rewritten(self):
+        storage = self._storage((("a", "a__sUp"),), expression="a + b")
+        histogram = storage.get_histogram_spec(_context(variation="sUp"), "pt")
+        assert histogram.binning.expression == "a__sUp + b"
+
+    def test_unaffected_variable_keeps_binning_object(self):
+        storage = self._storage((("other", "other__sUp"),))
+        histogram = storage.get_histogram_spec(_context(variation="sUp"), "pt")
+        assert histogram.binning.expression is None
+
+    def test_context_without_column_map_is_not_rewritten(self):
+        storage = self._storage(())
+        histogram = storage.get_histogram_spec(_context(variation="sUp"), "pt")
+        assert histogram.binning.expression is None

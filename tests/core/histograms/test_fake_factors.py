@@ -6,6 +6,8 @@ import pytest
 import ROOT
 from order import Channel
 
+from xyh.config.systematics import NtupleShift, SystematicsConfig
+from xyh.core import systematics
 from xyh.core.histograms import fake_factors
 from xyh.core.histograms.fake_factors import run_fake_factor_histograms
 from xyh.core.io import dump_json, load_json
@@ -363,3 +365,151 @@ class TestRunFakeFactorHistograms:
         hist = root_file.Get("c/tt/cat/data_proc/ds_data_1/pt__fake_factors")
         assert hist.GetBinContent(1) == 10.0
         root_file.Close()
+
+
+class TestRunFakeFactorHistogramsSystematics:
+    @staticmethod
+    def _enable(monkeypatch, shifts=("S",), **cfg):
+        monkeypatch.setattr(systematics, "default_variations", [])
+        monkeypatch.setattr(
+            fake_factors,
+            "load_fn",
+            lambda path: (
+                lambda campaign, channel: [
+                    NtupleShift(name=s, shift=s) for s in shifts
+                ]
+            ),
+        )
+        return {
+            "systematics_cfg": SystematicsConfig(enabled=True, **cfg),
+            "systematics_fn_path": "pkg:systematics",
+        }
+
+    @staticmethod
+    def _inputs(extra=None):
+        contents = {
+            _key("tt", "data_proc", "ds_data_1", "pt"): (10.0, 20.0),
+            _key("tt", "data_proc", "ds_data_2", "pt"): (5.0, 5.0),
+            _key("tt", "tt_proc", "ds_tt", "pt"): (1.0, 2.0),
+        }
+        contents.update(extra or {})
+        return contents
+
+    def test_run_shifted_jetfakes_are_data_minus_shifted_backgrounds(
+        self, tmp_path, patch_config, write_inputs, monkeypatch
+    ):
+        patch_config({"tt": _make_inventory("tt")})
+        kwargs = self._enable(monkeypatch)
+        write_inputs(
+            self._inputs(
+                {
+                    _key("tt", "tt_proc", "ds_tt", "pt", f"{FF}-SUp"): (
+                        2.0,
+                        3.0,
+                    ),
+                    # Nominal data and MC must not be used for the shifts
+                    _key("tt", "data_proc", "ds_data_1", "pt", "SUp"): (
+                        900.0,
+                        900.0,
+                    ),
+                }
+            )
+        )
+        _run(tmp_path, **kwargs)
+        _, keys, hists = _read_output(tmp_path)
+        prefix = "c/tt/cat/jetfakes/jetfakes/pt__"
+        assert keys == sorted(prefix + v for v in ("nominal", "SUp", "SDown"))
+        assert hists[prefix + "nominal"] == [14.0, 23.0]
+        assert hists[prefix + "SUp"] == [13.0, 22.0]
+        # SDown has no shifted backgrounds, so `fake_factors` is used
+        assert hists[prefix + "SDown"] == [14.0, 23.0]
+
+    def test_run_shifted_background_falls_back_per_dataset(
+        self, tmp_path, patch_config, write_inputs, monkeypatch, datasets
+    ):
+        datasets["tt_proc"] = ["ds_tt", "ds_tt2"]
+        patch_config({"tt": _make_inventory("tt")})
+        kwargs = self._enable(monkeypatch)
+        write_inputs(
+            self._inputs(
+                {
+                    _key("tt", "tt_proc", "ds_tt2", "pt"): (4.0, 4.0),
+                    # Only ds_tt has the shifted histogram
+                    _key("tt", "tt_proc", "ds_tt", "pt", f"{FF}-SUp"): (
+                        10.0,
+                        10.0,
+                    ),
+                }
+            )
+        )
+        _run(tmp_path, **kwargs)
+        _, _, hists = _read_output(tmp_path)
+        # data (15, 25) - (10 + 4, 10 + 4)
+        assert hists["c/tt/cat/jetfakes/jetfakes/pt__SUp"] == [1.0, 11.0]
+
+    def test_run_disabled_systematics_write_only_nominal(
+        self, tmp_path, patch_config, write_inputs
+    ):
+        patch_config({"tt": _make_inventory("tt")})
+        write_inputs(
+            self._inputs(
+                {_key("tt", "tt_proc", "ds_tt", "pt", f"{FF}-SUp"): (9.0, 9.0)}
+            )
+        )
+        _run(tmp_path, systematics_cfg=SystematicsConfig(enabled=False))
+        _, keys, hists = _read_output(tmp_path)
+        assert keys == ["c/tt/cat/jetfakes/jetfakes/pt__nominal"]
+        assert hists[keys[0]] == [14.0, 23.0]
+
+    def test_run_shifts_only_for_configured_variables(
+        self, tmp_path, patch_config, write_inputs, monkeypatch
+    ):
+        patch_config({"tt": _make_inventory("tt")})
+        kwargs = self._enable(monkeypatch, variables=("mass",))
+        contents = {}
+        for variable in ("pt", "mass"):
+            for proc, ds in (
+                ("data_proc", "ds_data_1"),
+                ("data_proc", "ds_data_2"),
+                ("tt_proc", "ds_tt"),
+            ):
+                contents[_key("tt", proc, ds, variable)] = (1.0,)
+        contents[_key("tt", "tt_proc", "ds_tt", "mass", f"{FF}-SUp")] = (2.0,)
+        write_inputs(contents)
+        _run(tmp_path, variables=["pt", "mass"], **kwargs)
+        _, keys, _ = _read_output(tmp_path)
+        assert keys == sorted(
+            [
+                "c/tt/cat/jetfakes/jetfakes/pt__nominal",
+                "c/tt/cat/jetfakes/jetfakes/mass__nominal",
+                "c/tt/cat/jetfakes/jetfakes/mass__SUp",
+                "c/tt/cat/jetfakes/jetfakes/mass__SDown",
+            ]
+        )
+
+    def test_run_shift_without_shifted_backgrounds_not_written(
+        self, tmp_path, patch_config, write_inputs, monkeypatch
+    ):
+        patch_config({"tt": _make_inventory("tt")})
+        kwargs = self._enable(monkeypatch)
+        write_inputs(
+            {
+                _key("tt", proc, ds, "pt"): (1.0,)
+                for proc, ds in (
+                    ("data_proc", "ds_data_1"),
+                    ("data_proc", "ds_data_2"),
+                    ("tt_proc", "ds_tt"),
+                )
+            }
+        )
+        _run(tmp_path, **kwargs)
+        _, keys, _ = _read_output(tmp_path)
+        assert keys == ["c/tt/cat/jetfakes/jetfakes/pt__nominal"]
+
+    def test_run_enabled_without_systematics_fn_raises(
+        self, tmp_path, patch_config, write_inputs
+    ):
+        patch_config({"tt": _make_inventory("tt")})
+        write_inputs(self._inputs())
+        with pytest.raises(ValueError, match="systematics_fn"):
+            _run(tmp_path, systematics_cfg=SystematicsConfig(enabled=True))

@@ -27,7 +27,11 @@ def test_compose_cfg_resolves_artifact_paths_from_tag():
 
 def test_compose_cfg_resolves_run_graphs_spec_paths_from_tag():
     cfg = resolve_cfg(compose_cfg("run_graphs", ["tags.shapes_tag=foo"]))
-    assert cfg["graph_specs_file"] == "data/output/foo/specs/graphs.json.gz"
+    assert cfg["graph_specs_dir"] == "data/output/foo/specs/graphs"
+    assert (
+        cfg["filters_and_weights_specs_dir"]
+        == "data/output/foo/specs/filters_and_weights"
+    )
     assert (
         cfg["histogram_keys_file"]
         == "data/output/foo/histograms/histogram_keys.json.gz"

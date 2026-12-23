@@ -2,6 +2,7 @@
 
 import cProfile
 import logging
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -11,7 +12,8 @@ from omegaconf import OmegaConf
 
 import xyh.binning
 from xyh import ROOT_DIR
-from xyh.core.specs.specs import Binning, Dataset, FiltersAndWeights
+from xyh.core.graph.job import JobResult
+from xyh.core.specs.specs import Binning, Dataset
 from xyh.shape_processor import run_graphs
 from xyh.shape_processor.run_graphs import (
     _log_report_summary,
@@ -206,19 +208,6 @@ def _binning_spec():
     )
 
 
-def _faw(process="data_proc", variation="nominal"):
-    return FiltersAndWeights(
-        campaign="c",
-        channel="tt",
-        category="cat",
-        process=process,
-        dataset="d",
-        variation=variation,
-        filters=[],
-        weights=[],
-    )
-
-
 def make_cfg(mode="histogram", profiling=False, **extra):
     cfg = {
         "inventory": {
@@ -253,8 +242,8 @@ def make_cfg(mode="histogram", profiling=False, **extra):
         "snapshots": {"columns": None},
         "dataset_specs_file": "specs/datasets.json.gz",
         "binning_specs_file": "specs/binning.json.gz",
-        "filters_and_weights_specs_file": "specs/faw.json.gz",
-        "graph_specs_file": "specs/graphs.json.gz",
+        "filters_and_weights_specs_dir": "specs/faw",
+        "graph_specs_dir": "specs/graphs",
         "histogram_keys_file": "hist/histogram_keys.json.gz",
         "histograms_output_dir": "hist",
         "snapshots_output_dir": "snaps",
@@ -265,31 +254,27 @@ def make_cfg(mode="histogram", profiling=False, **extra):
 
 
 @pytest.fixture
-def mocks(monkeypatch):
+def mocks(monkeypatch, tmp_path):
     """Patch all collaborators of `_run` and record the calls."""
-    graphs = ["g1", "g2"]
+    monkeypatch.chdir(tmp_path)
     m = SimpleNamespace(
-        graphs=graphs,
         dataset_specs=[_dataset_spec()],
         binning_specs=[_binning_spec()],
-        faw_specs=[
-            _faw("data_proc"),
-            _faw("data_proc", "up"),
-            _faw("mc_proc"),
-        ],
         dump_json=MagicMock(name="dump_json"),
-        execute=MagicMock(name="execute"),
-        build_histograms=MagicMock(return_value=graphs),
-        build_snapshots=MagicMock(return_value=graphs),
-        build_binning=MagicMock(return_value=graphs),
-        graphs_to_specs=MagicMock(return_value="graph-specs"),
-        histogram_keys=MagicMock(return_value="hist-keys"),
         derive_binning=MagicMock(name="derive_binning"),
         load_binning_overrides=MagicMock(return_value="overrides"),
+        join_keys=MagicMock(name="join_histogram_keys"),
+        log_missing=MagicMock(name="log_missing_shifts"),
+        dumper=MagicMock(name="ChannelDumper"),
+        results=[JobResult(index=0, n_graphs=2, n_specs=3, build_s=1.5)],
     )
-    m.create_dataset_specs = MagicMock(return_value=m.dataset_specs)
+    m.execute_jobs = MagicMock(name="execute_jobs", return_value=m.results)
+    m.discover_ntuples = MagicMock(
+        return_value=SimpleNamespace(
+            dataset_specs=m.dataset_specs, shift_columns=None
+        )
+    )
     m.create_binning_specs = MagicMock(return_value=m.binning_specs)
-    m.create_faw_specs = MagicMock(return_value=m.faw_specs)
     variable = SimpleNamespace(name="pt", x_title="p_T")
     m.inventory = SimpleNamespace(
         variables=[variable, SimpleNamespace(name="eta", x_title=None)]
@@ -298,22 +283,13 @@ def mocks(monkeypatch):
     m.resolve_processes = MagicMock(return_value=["data_proc"])
 
     monkeypatch.setattr(run_graphs, "dump_json", m.dump_json)
-    monkeypatch.setattr(run_graphs, "execute", m.execute)
-    monkeypatch.setattr(
-        run_graphs, "build_histograms_graph", m.build_histograms
-    )
-    monkeypatch.setattr(run_graphs, "build_snapshots_graph", m.build_snapshots)
-    monkeypatch.setattr(run_graphs, "build_binning_graph", m.build_binning)
-    monkeypatch.setattr(run_graphs, "graphs_to_specs", m.graphs_to_specs)
-    monkeypatch.setattr(run_graphs, "histogram_keys", m.histogram_keys)
-    monkeypatch.setattr(
-        run_graphs, "create_dataset_specs", m.create_dataset_specs
-    )
+    monkeypatch.setattr(run_graphs, "execute_jobs", m.execute_jobs)
+    monkeypatch.setattr(run_graphs, "ChannelDumper", m.dumper)
+    monkeypatch.setattr(run_graphs, "join_histogram_keys", m.join_keys)
+    monkeypatch.setattr(run_graphs, "log_missing_shifts", m.log_missing)
+    monkeypatch.setattr(run_graphs, "discover_ntuples", m.discover_ntuples)
     monkeypatch.setattr(
         run_graphs, "create_binning_specs", m.create_binning_specs
-    )
-    monkeypatch.setattr(
-        run_graphs, "create_filters_and_weights_specs", m.create_faw_specs
     )
     monkeypatch.setattr(run_graphs, "load_inventory", m.load_inventory)
     monkeypatch.setattr(run_graphs, "resolve_processes", m.resolve_processes)
@@ -332,10 +308,29 @@ def _dumped(mocks):
     }
 
 
+def _settings(mocks):
+    return mocks.execute_jobs.call_args.args[1]
+
+
+def _drive_callback(mocks):
+    """Let the mocked `execute_jobs` report all results to `on_result`."""
+
+    def execute(jobs, settings, *, on_result, **kwargs):
+        for result in mocks.results:
+            on_result(jobs[0], result)
+        return mocks.results
+
+    mocks.execute_jobs.side_effect = execute
+
+
+def _jobs(mocks):
+    return mocks.execute_jobs.call_args.args[0]
+
+
 class TestRunHistogramMode:
     def test_specs_are_created_from_config(self, mocks):
         _run(*make_cfg())
-        mocks.create_dataset_specs.assert_called_once_with(
+        mocks.discover_ntuples.assert_called_once_with(
             inventory_factory_fn_path="pkg:inv",
             inventory_factory_kwargs={"opt": 1},
             campaigns=["c"],
@@ -344,48 +339,67 @@ class TestRunHistogramMode:
             ntuple_base_dir=Path("/store"),
             ntuple_tag="ntag",
             ntuple_friends=["ff"],
+            index_dir=Path("data/ntuple_index"),
+            query_shifts=False,
+            refresh=False,
+            num_workers=3,
         )
         kwargs = mocks.create_binning_specs.call_args.kwargs
         assert kwargs["variables"] == ["pt", "eta"]
         assert kwargs["binning_overrides"] is None
-        kwargs = mocks.create_faw_specs.call_args.kwargs
-        assert kwargs["filters_fn_path"] == "pkg:filters"
-        assert kwargs["weights_fn_path"] == "pkg:weights"
-        assert kwargs["categories"] == ["cat"]
 
-    def test_specs_and_graph_specs_are_dumped(self, mocks):
+    def test_dataset_and_binning_specs_are_dumped(self, mocks):
         _run(*make_cfg())
         dumped = _dumped(mocks)
         assert dumped["specs/datasets.json.gz"][0]["dataset"] == "d"
         assert dumped["specs/binning.json.gz"][0]["variable"] == "pt"
-        assert len(dumped["specs/faw.json.gz"]) == 3
-        assert dumped["specs/graphs.json.gz"] == "graph-specs"
+        assert len(dumped) == 2
 
-    def test_histogram_graphs_built_and_executed(self, mocks):
+    def test_settings_are_plain_and_complete(self, mocks):
         _run(*make_cfg())
-        mocks.build_histograms.assert_called_once()
-        contexts, second, storage, output_dir = (
-            mocks.build_histograms.call_args.args
+        settings = _settings(mocks)
+        assert settings.inventory_factory_fn_path == "pkg:inv"
+        assert type(settings.inventory_factory_kwargs) is dict
+        assert settings.inventory_factory_kwargs == {"opt": 1}
+        assert settings.categories == ["cat"]
+        assert type(settings.categories) is list
+        assert settings.filters_fn_path == "pkg:filters"
+        assert settings.weights_fn_path == "pkg:weights"
+        assert settings.mode == "histogram"
+        assert settings.output_dir == "hist"
+        assert settings.binning_specs == tuple(mocks.binning_specs)
+        assert settings.data_processes is None
+        assert settings.execute is True
+
+    def test_jobs_executed_with_configured_workers(self, mocks):
+        _run(*make_cfg())
+        assert [j.dataset_spec.dataset for j in _jobs(mocks)] == ["d"]
+        kwargs = mocks.execute_jobs.call_args.kwargs
+        assert kwargs["num_workers"] == 3
+        assert kwargs["num_threads"] == 2
+        mocks.dumper.assert_called_once_with(
+            _jobs(mocks), Path("specs/graphs"), Path("specs/faw")
         )
-        assert second is None
-        assert output_dir == Path("hist")
-        assert [(c.process, c.variation) for c in contexts] == [
-            ("data_proc", "nominal"),
-            ("data_proc", "up"),
-            ("mc_proc", "nominal"),
+
+    def test_on_result_forwards_each_job_and_result_to_the_dumper(self, mocks):
+        mocks.results[:] = [
+            JobResult(index=0, n_graphs=1),
+            JobResult(index=1, n_graphs=2),
         ]
-        assert contexts[0].dataset == "d"
-        assert storage.get_variables(contexts[0]) == ["pt"]
-        mocks.build_snapshots.assert_not_called()
-        mocks.build_binning.assert_not_called()
-        mocks.execute.assert_called_once_with(
-            mocks.graphs, num_workers=3, num_threads=2
-        )
-
-    def test_histogram_keys_dumped_to_configured_file(self, mocks):
+        _drive_callback(mocks)
         _run(*make_cfg())
-        mocks.histogram_keys.assert_called_once_with(mocks.graphs)
-        assert _dumped(mocks)["hist/histogram_keys.json.gz"] == "hist-keys"
+        jobs = _jobs(mocks)
+        add = mocks.dumper.return_value.add
+        assert [c.args for c in add.call_args_list] == [
+            (jobs[0], mocks.results[0]),
+            (jobs[0], mocks.results[1]),
+        ]
+
+    def test_histogram_keys_joined_into_configured_file(self, mocks):
+        _run(*make_cfg())
+        mocks.join_keys.assert_called_once_with(
+            Path("hist/histogram_keys.json.gz"), mocks.results
+        )
 
     def test_binning_derivation_not_run(self, mocks):
         _run(*make_cfg())
@@ -415,54 +429,114 @@ class TestRunHistogramMode:
         _run(cfg, profiling)
         mocks.load_binning_overrides.assert_not_called()
 
+    def test_missing_shifts_are_logged_once_from_all_results(self, mocks):
+        mocks.results[:] = [
+            JobResult(index=0, missing_shifts={("c", "tt", "a")}),
+            JobResult(index=1, missing_shifts={("c", "tt", "b")}),
+        ]
+        _run(*make_cfg())
+        mocks.log_missing.assert_called_once_with(
+            {("c", "tt", "a"), ("c", "tt", "b")}
+        )
+
+    def test_unshifted_variables_are_warned_once_each(self, mocks, caplog):
+        pair = ("pt", "CMS_scale")
+        mocks.results[:] = [
+            JobResult(index=0, unshifted_variables={pair}),
+            JobResult(index=1, unshifted_variables={pair}),
+        ]
+        _drive_callback(mocks)
+        with caplog.at_level(logging.WARNING, logger=run_graphs.__name__):
+            _run(*make_cfg())
+        assert caplog.text.count("Variable 'pt' has no shifted columns") == 1
+
+    def test_unshifted_variables_are_warned_before_processing_finishes(
+        self, mocks, caplog
+    ):
+        mocks.results[:] = [
+            JobResult(index=0, unshifted_variables={("pt", "CMS_scale")}),
+            JobResult(index=1, unshifted_variables={("eta", "CMS_scale")}),
+        ]
+        seen = []
+
+        def execute(jobs, settings, *, on_result, **kwargs):
+            for result in mocks.results:
+                on_result(jobs[0], result)
+                seen.append(caplog.text.count("has no shifted columns"))
+            return mocks.results
+
+        mocks.execute_jobs.side_effect = execute
+        with caplog.at_level(logging.WARNING, logger=run_graphs.__name__):
+            _run(*make_cfg())
+        # One new warning right after each result, before execute_jobs returns
+        assert seen == [1, 2]
+
+    def test_fragments_are_removed_after_success(self, mocks):
+        _run(*make_cfg())
+        fragment_dir = Path(_settings(mocks).fragment_dir)
+        assert not fragment_dir.exists()
+        assert fragment_dir.parent.name == "specs"
+        assert fragment_dir.name.startswith(".fragments-")
+
+    def test_fragments_are_removed_after_failure(self, mocks):
+        mocks.execute_jobs.side_effect = RuntimeError("boom")
+        with pytest.raises(RuntimeError, match="boom"):
+            _run(*make_cfg())
+        fragment_dir = Path(_settings(mocks).fragment_dir)
+        assert not fragment_dir.exists()
+        mocks.join_keys.assert_not_called()
+
+    def test_execute_flag_is_passed_to_the_jobs(self, mocks):
+        cfg, profiling = make_cfg()
+        cfg["graph_processing"]["execute"] = False
+        _run(cfg, profiling)
+        assert _settings(mocks).execute is False
+
 
 class TestRunSnapshotMode:
     def test_columns_none_passed_as_none(self, mocks):
         _run(*make_cfg("snapshot"))
-        contexts, columns, storage, output_dir = (
-            mocks.build_snapshots.call_args.args
-        )
-        assert columns is None
-        assert output_dir == Path("snaps")
-        assert len(contexts) == 3
+        settings = _settings(mocks)
+        assert settings.snapshot_columns is None
+        assert settings.output_dir == "snaps"
+        assert settings.mode == "snapshot"
 
     def test_empty_columns_passed_as_none(self, mocks):
         cfg, profiling = make_cfg("snapshot")
         cfg["snapshots"]["columns"] = []
         _run(cfg, profiling)
-        assert mocks.build_snapshots.call_args.args[1] is None
+        assert _settings(mocks).snapshot_columns is None
 
-    def test_columns_passed_as_plain_list(self, mocks):
+    def test_columns_passed_as_plain_tuple(self, mocks):
         cfg, profiling = make_cfg("snapshot")
         cfg["snapshots"]["columns"] = ["pt_.*", "eta"]
         _run(cfg, profiling)
-        columns = mocks.build_snapshots.call_args.args[1]
-        assert type(columns) is list
-        assert columns == ["pt_.*", "eta"]
+        assert _settings(mocks).snapshot_columns == ("pt_.*", "eta")
 
-    def test_histogram_keys_not_dumped(self, mocks):
+    def test_histogram_keys_not_joined(self, mocks):
         _run(*make_cfg("snapshot"))
-        mocks.histogram_keys.assert_not_called()
-        assert "hist/histogram_keys.json.gz" not in _dumped(mocks)
-        mocks.build_histograms.assert_not_called()
-        mocks.execute.assert_called_once()
+        mocks.join_keys.assert_not_called()
+        mocks.execute_jobs.assert_called_once()
         mocks.derive_binning.assert_not_called()
+
+    def test_datasets_are_not_split_into_chunk_jobs(self, mocks):
+        cfg, profiling = make_cfg("snapshot")
+        mocks.dataset_specs[0] = replace(
+            mocks.dataset_specs[0], files_per_chunk=1
+        )
+        _run(cfg, profiling)
+        assert len(_jobs(mocks)) == 1
 
 
 class TestRunBinningMode:
-    def test_binning_graph_built_for_data_only_and_binning_derived(self, mocks):
+    def test_data_processes_are_selected_and_binning_derived(self, mocks):
         _run(*make_cfg("binning"))
-        contexts, storage, output_dir = mocks.build_binning.call_args.args
-        # Only nominal data events are used
-        assert [(c.process, c.variation) for c in contexts] == [
-            ("data_proc", "nominal")
-        ]
-        assert output_dir == Path("binning")
-        mocks.execute.assert_called_once_with(
-            mocks.graphs, num_workers=3, num_threads=2
-        )
-        mocks.histogram_keys.assert_not_called()
-        assert "hist/histogram_keys.json.gz" not in _dumped(mocks)
+        settings = _settings(mocks)
+        assert settings.data_processes == frozenset({"data_proc"})
+        assert settings.output_dir == "binning"
+        assert settings.mode == "binning"
+        mocks.execute_jobs.assert_called_once()
+        mocks.join_keys.assert_not_called()
 
         mocks.derive_binning.assert_called_once()
         args = mocks.derive_binning.call_args.args
@@ -475,6 +549,12 @@ class TestRunBinningMode:
             ("tt", "pt"): "p_T",
             ("tt", "eta"): "eta",
         }
+
+    def test_binning_not_derived_without_execution(self, mocks):
+        cfg, profiling = make_cfg("binning")
+        cfg["graph_processing"]["execute"] = False
+        _run(cfg, profiling)
+        mocks.derive_binning.assert_not_called()
 
     def test_only_binning_variables_are_considered(self, mocks):
         _run(*make_cfg("binning"))
@@ -494,6 +574,7 @@ class TestRunBinningMode:
         _run(cfg, profiling)
         files = _dumped(mocks)["specs/datasets.json.gz"][0]["files"]
         assert files == {"main": ["a", "b"], "ff": ["x", "y"]}
+        assert _jobs(mocks)[0].dataset_spec.files == files
         # The original spec object is not modified
         assert mocks.dataset_specs[0].files["main"] == ["a", "b", "c"]
 
@@ -507,8 +588,8 @@ class TestRunInvalidMode:
     def test_invalid_mode_raises_after_dumping_specs(self, mocks):
         with pytest.raises(ValueError, match="Invalid graph processing mode"):
             _run(*make_cfg("bogus"))
-        assert mocks.dump_json.call_count == 3
-        mocks.execute.assert_not_called()
+        assert mocks.dump_json.call_count == 2
+        mocks.execute_jobs.assert_not_called()
 
 
 class TestRunProfilingReport:
@@ -520,8 +601,26 @@ class TestRunProfilingReport:
         assert report["python"]["num_threads"] == 2
         assert report["python"]["total_wall_s"] >= report["subgraphs_wall_s"]
         assert report["totals"]["subgraphs"] == 2
+        assert report["totals"]["build_s"] == 1.5
         assert report["memory"]["peak_rss_mb"] > 0
         assert report["subgraphs"] == []
+
+    def test_report_contains_subgraph_profiles_and_summed_totals(self, mocks):
+        profile = {
+            "n_nodes": 5,
+            "n_leaf_nodes": 2,
+            "events_processed": 0,
+        }
+        profiles = [profile, dict(profile, n_nodes=7)]
+        mocks.results[:] = [
+            JobResult(index=0, n_graphs=1, profiles=[profiles[0]]),
+            JobResult(index=1, n_graphs=1, profiles=[profiles[1]]),
+        ]
+        report = _run(*make_cfg(profiling=True))
+        assert report["subgraphs"] == profiles
+        assert report["totals"]["subgraphs"] == 2
+        assert report["totals"]["nodes_declared"] == 12
+        assert report["totals"]["leaf_nodes"] == 4
 
     def test_cprofile_flag_is_recorded(self, mocks):
         cfg, profiling = make_cfg(profiling=True)

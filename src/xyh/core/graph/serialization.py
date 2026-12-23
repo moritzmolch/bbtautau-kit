@@ -1,7 +1,7 @@
 import os
 from dataclasses import asdict
 
-from networkx import DiGraph, compose_all
+from networkx import DiGraph
 from networkx.readwrite import json_graph
 
 from xyh.core.graph.node import Node
@@ -10,9 +10,8 @@ from xyh.core.specs.specs import Histogram
 # Node type names written to the graph specs for each operation
 _TYPE_NAMES = {
     "input_files": "InputFilesNode",
+    "define": "DefineNode",
     "filter": "FilterNode",
-    "weight": "WeightNode",
-    "weight_product": "WeightProductNode",
     "histogram": "HistogramNode",
     "snapshot": "SnapshotNode",
     "binning": "BinningNode",
@@ -50,7 +49,7 @@ def _histogram_key(data: Histogram) -> str:
     )
 
 
-def _node_spec(node: Node, graph: DiGraph) -> dict:
+def _node_spec(node: Node, graph: DiGraph, cache: dict | None = None) -> dict:
     """
     Create a JSON-serializable description of a node.
 
@@ -68,6 +67,12 @@ def _node_spec(node: Node, graph: DiGraph) -> dict:
     graph : DiGraph
         The graph containing the node.
 
+    cache : dict | None
+        Cache of the descriptions of `"input_files"` nodes by spec digest.
+        Datasets are shared by many nodes, so their (large) description is
+        created once. Descriptions of cached nodes are shared objects and must
+        not be modified. Default: `None`, no caching.
+
     Returns
     -------
     dict
@@ -77,11 +82,19 @@ def _node_spec(node: Node, graph: DiGraph) -> dict:
     data = node.data
     match node.operation:
         case "input_files":
-            return asdict(data)
-        case "filter" | "weight":
-            return {"name": data.name, "expression": data.expression}
-        case "weight_product":
-            return {"weights": [w.name for w in data.weights]}
+            if cache is None:
+                return asdict(data)
+            if data.digest not in cache:
+                cache[data.digest] = asdict(data)
+            return cache[data.digest]
+        case "filter":
+            return {
+                "name": data.name,
+                "expression": data.expression,
+                "deferred": data.deferred,
+            }
+        case "define":
+            return {"columns": dict(data.columns)}
         case "histogram" | "binning":
             spec = {
                 "campaign": data.binning.campaign,
@@ -106,6 +119,7 @@ def _node_spec(node: Node, graph: DiGraph) -> dict:
                 write_node.data.output_dir,
             )
             spec["hist_path"] = _histogram_key(data)
+            spec["weight_column"] = data.weight_column
             return spec
         case "snapshot":
             spec = asdict(data)
@@ -134,16 +148,23 @@ def graphs_to_specs(graphs: list[DiGraph]) -> dict:
     if len(graphs) == 0:
         return json_graph.node_link_data(DiGraph())
 
-    combined = compose_all(graphs)
+    # The graphs are disjoint or share identical nodes, so they are iterated
+    # directly instead of composing a copy. Nodes with the same hash appear
+    # only once in the specs graph. Edges to nodes of other graphs cannot
+    # occur.
     specs_graph = DiGraph()
-    for node_hash, attributes in combined.nodes(data=True):
-        node: Node = attributes["node"]
-        specs_graph.add_node(
-            node_hash,
-            type=_TYPE_NAMES[node.operation],
-            spec=_node_spec(node, combined),
-        )
-    specs_graph.add_edges_from(combined.edges)
+    input_files_cache: dict = {}
+    for graph in graphs:
+        for node_hash, attributes in graph.nodes(data=True):
+            if node_hash in specs_graph:
+                continue
+            node: Node = attributes["node"]
+            specs_graph.add_node(
+                node_hash,
+                type=_TYPE_NAMES[node.operation],
+                spec=_node_spec(node, graph, input_files_cache),
+            )
+        specs_graph.add_edges_from(graph.edges)
 
     return json_graph.node_link_data(specs_graph)
 
